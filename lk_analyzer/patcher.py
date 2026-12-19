@@ -1,0 +1,469 @@
+from __future__ import annotations
+
+import hashlib
+import shutil
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .config_manager import (
+    ConfigValidationResult,
+    parse_hex_or_int,
+    validate_kconfig_against_binary,
+)
+from .engine import AnalysisSession
+from .models import InstructionSet
+
+
+@dataclass
+class PatchExecutionResult:
+    success: bool
+    dry_run: bool
+    original_path: str
+    output_path: Optional[str]
+    backup_path: Optional[str]
+    original_sha256: str
+    original_md5: str
+    patched_sha256: Optional[str]
+    patched_md5: Optional[str]
+    original_size: int
+    patched_size: Optional[int]
+    integration_address: Optional[int]
+    file_offset: Optional[int]
+    isa: Optional[InstructionSet]
+    original_bytes_hex: Optional[str]
+    replacement_bytes_hex: Optional[str]
+    changed_byte_count: int
+    before_disassembly: List[Dict[str, str]] = field(default_factory=list)
+    after_disassembly: List[Dict[str, str]] = field(default_factory=list)
+    extra_regions: List[Dict[str, Any]] = field(default_factory=list)
+    validation: Optional[ConfigValidationResult] = None
+    post_checks: List[Dict[str, Any]] = field(default_factory=list)
+    verification_stages: Dict[str, Any] = field(default_factory=dict)
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    timestamp_utc: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "success": self.success,
+            "dry_run": self.dry_run,
+            "timestamp_utc": self.timestamp_utc,
+            "original_path": self.original_path,
+            "output_path": self.output_path,
+            "backup_path": self.backup_path,
+            "hashes": {
+                "original_sha256": self.original_sha256,
+                "original_md5": self.original_md5,
+                "patched_sha256": self.patched_sha256,
+                "patched_md5": self.patched_md5,
+            },
+            "sizes": {
+                "original_size": self.original_size,
+                "patched_size": self.patched_size,
+            },
+            "patch_site": {
+                "integration_address": (
+                    f"0x{self.integration_address:08x}" if self.integration_address is not None else None
+                ),
+                "file_offset": f"0x{self.file_offset:x}" if self.file_offset is not None else None,
+                "isa": self.isa.value if self.isa else None,
+                "original_bytes": self.original_bytes_hex,
+                "replacement_bytes": self.replacement_bytes_hex,
+                "changed_byte_count": self.changed_byte_count,
+            },
+            "before_disassembly": self.before_disassembly,
+            "after_disassembly": self.after_disassembly,
+            "extra_regions": self.extra_regions,
+            "validation": self.validation.to_dict() if self.validation else None,
+            "post_checks": self.post_checks,
+            "verification_stages": self.verification_stages,
+            "errors": self.errors,
+            "warnings": self.warnings,
+        }
+
+
+def _disasm_context_bytes(
+    raw_file: bytes,
+    payload_offset: int,
+    base_va: int,
+    func_va: int,
+    func_end: int,
+    site_va: int,
+    isa: InstructionSet,
+    session: AnalysisSession,
+    radius: int = 5,
+) -> List[Dict[str, str]]:
+    start_poff = func_va - base_va
+    span = max(min(func_end - func_va, 0x2000), 16)
+    file_start = payload_offset + start_poff
+    chunk = raw_file[file_start : file_start + span]
+    insns = session.disassembler.disasm_range(chunk, func_va, isa, detail=False, count=400)
+    rows = [
+        {
+            "address": f"0x{ins.address:08x}",
+            "addr_int": ins.address,
+            "bytes": ins.bytes.hex(),
+            "mnemonic": ins.mnemonic,
+            "operands": ins.op_str,
+        }
+        for ins in insns
+        if ins.address < func_end
+    ]
+    idx = -1
+    for i, r in enumerate(rows):
+        if r["addr_int"] == site_va:
+            idx = i
+            break
+    if idx < 0:
+        return [
+            {"address": r["address"], "bytes": r["bytes"], "mnemonic": r["mnemonic"], "operands": r["operands"]}
+            for r in rows[: radius * 2 + 1]
+        ]
+    lo = max(0, idx - radius)
+    hi = min(len(rows), idx + radius + 1)
+    return [
+        {"address": r["address"], "bytes": r["bytes"], "mnemonic": r["mnemonic"], "operands": r["operands"]}
+        for r in rows[lo:hi]
+    ]
+
+
+def apply_safe_patch(
+    session: AnalysisSession,
+    config: Dict[str, Any],
+    output_path: Optional[str] = None,
+    backup_dir: Optional[str] = None,
+    dry_run: bool = False,
+) -> PatchExecutionResult:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    orig_path = Path(session.report.container.file_path).resolve()
+    orig_raw = orig_path.read_bytes()
+    orig_sha = hashlib.sha256(orig_raw).hexdigest()
+    orig_md5 = hashlib.md5(orig_raw).hexdigest()
+
+    val = validate_kconfig_against_binary(config, session, allow_hash_mismatch=False)
+    res = PatchExecutionResult(
+        success=False,
+        dry_run=dry_run,
+        original_path=str(orig_path),
+        output_path=str(Path(output_path).resolve()) if output_path else None,
+        backup_path=None,
+        original_sha256=orig_sha,
+        original_md5=orig_md5,
+        patched_sha256=None,
+        patched_md5=None,
+        original_size=len(orig_raw),
+        patched_size=None,
+        integration_address=parse_hex_or_int(config.get("CONFIG_PATCH_INTEGRATION_ADDR")),
+        file_offset=val.patch_file_offset,
+        isa=val.patch_isa,
+        original_bytes_hex=config.get("CONFIG_PATCH_ORIGINAL_BYTES"),
+        replacement_bytes_hex=config.get("CONFIG_PATCH_REPLACEMENT_BYTES"),
+        changed_byte_count=0,
+        validation=val,
+        warnings=list(val.warnings),
+        timestamp_utc=ts,
+        verification_stages={
+            "1_analysis_completed": True,
+            "2_patch_generated": False,
+            "3_patch_statically_validated": False,
+            "4_emulator_tested": False,
+            "5_physical_hardware_boot_tested": False,
+        },
+    )
+
+    if orig_sha != session.report.container.sha256:
+        res.errors.append("Input binary changed on disk since analysis started; aborting patch.")
+        return res
+
+    if not val.valid:
+        res.errors.extend(val.errors)
+        return res
+
+    patch_ready = config.get("CONFIG_PATCH_READY")
+    if patch_ready is False or (
+        isinstance(patch_ready, str) and patch_ready.strip().lower() in ("n", "false", "0", "no")
+    ):
+        res.errors.append("No verified automatic patch integration plan is available for this image.")
+        return res
+
+    int_va = res.integration_address
+    foff = val.patch_file_offset
+    isa = val.patch_isa
+    assert int_va is not None and foff is not None and isa is not None
+
+    orig_bytes = bytes.fromhex(str(res.original_bytes_hex).replace(" ", ""))
+    repl_bytes = bytes.fromhex(str(res.replacement_bytes_hex).replace(" ", ""))
+
+    if foff < 0 or foff + len(orig_bytes) > len(orig_raw):
+        res.errors.append(f"Patch file offset 0x{foff:x} (+{len(orig_bytes)} bytes) exceeds file size.")
+        return res
+
+    if orig_raw[foff : foff + len(orig_bytes)] != orig_bytes:
+        res.errors.append(
+            f"Raw file bytes at offset 0x{foff:x} do not match expected original_bytes ({orig_bytes.hex()})."
+        )
+        return res
+
+    containing_fn = None
+    for fn in session.report.functions.values():
+        if fn.address <= int_va < fn.end_address:
+            containing_fn = fn
+            break
+    if containing_fn is None:
+        res.errors.append(f"Refusing to patch outside discovered function bounds (0x{int_va:08x}).")
+        return res
+
+    patched_buf = bytearray(orig_raw)
+    patched_buf[foff : foff + len(repl_bytes)] = repl_bytes
+    allowed_ranges = [(foff, foff + len(repl_bytes))]
+
+    extra_addr = parse_hex_or_int(config.get("CONFIG_PATCH_EXTRA_ADDR"))
+    if extra_addr is not None:
+        extra_size = parse_hex_or_int(config.get("CONFIG_PATCH_EXTRA_SIZE"))
+        extra_repl_hex = config.get("CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES")
+        extra_fo = session.addr_space.va_to_file_offset(extra_addr)
+        if extra_size is None or extra_fo is None or not isinstance(extra_repl_hex, str) or not extra_repl_hex:
+            res.errors.append("Extra patch region config is incomplete.")
+            return res
+        try:
+            extra_repl = bytes.fromhex(extra_repl_hex.replace(" ", ""))
+        except ValueError as exc:
+            res.errors.append(f"Invalid extra patch replacement hex: {exc}")
+            return res
+        if len(extra_repl) != extra_size or extra_fo + extra_size > len(orig_raw):
+            res.errors.append("Extra patch region size does not fit the target file.")
+            return res
+        orig_extra_bytes = orig_raw[extra_fo : extra_fo + extra_size]
+        expected_extra_hash = config.get("CONFIG_PATCH_EXTRA_ORIGINAL_SHA256")
+        if (
+            isinstance(expected_extra_hash, str)
+            and expected_extra_hash
+            and hashlib.sha256(orig_extra_bytes).hexdigest().lower() != expected_extra_hash.lower()
+        ):
+            res.errors.append(
+                f"Raw file bytes at extra region offset 0x{extra_fo:x} do not match expected original SHA-256."
+            )
+            return res
+        if foff < extra_fo + extra_size and extra_fo < foff + len(repl_bytes):
+            res.errors.append("Main patch range and extra patch region overlap.")
+            return res
+        patched_buf[extra_fo : extra_fo + extra_size] = extra_repl
+        allowed_ranges.append((extra_fo, extra_fo + extra_size))
+        res.extra_regions.append(
+            {
+                "name": "modern_text_boot_menu_payload",
+                "address": f"0x{extra_addr:08x}",
+                "file_offset": f"0x{extra_fo:x}",
+                "size": extra_size,
+                "original_sha256": hashlib.sha256(orig_extra_bytes).hexdigest(),
+                "replacement_sha256": hashlib.sha256(extra_repl).hexdigest(),
+            }
+        )
+
+    patched_bytes = bytes(patched_buf)
+
+    diffs = [i for i in range(len(orig_raw)) if orig_raw[i] != patched_bytes[i]]
+    out_of_range_diffs = [
+        i for i in diffs if not any(lo <= i < hi for lo, hi in allowed_ranges)
+    ]
+    res.changed_byte_count = len(diffs)
+    res.patched_size = len(patched_bytes)
+    res.patched_sha256 = hashlib.sha256(patched_bytes).hexdigest()
+    res.patched_md5 = hashlib.md5(patched_bytes).hexdigest()
+
+    base_va = session.addr_space.base_address
+    poff_base = session.report.container.payload_offset
+    res.before_disassembly = _disasm_context_bytes(
+        orig_raw, poff_base, base_va, containing_fn.address, containing_fn.end_address, int_va, isa, session
+    )
+    res.after_disassembly = _disasm_context_bytes(
+        patched_bytes, poff_base, base_va, containing_fn.address, containing_fn.end_address, int_va, isa, session
+    )
+
+    after_site_row = next((r for r in res.after_disassembly if int(r["address"], 16) == int_va), None)
+    post_checks = [
+        {
+            "check": "binary_size_preserved",
+            "passed": len(patched_bytes) == len(orig_raw),
+            "detail": f"original={len(orig_raw)} bytes, patched={len(patched_bytes)} bytes",
+        },
+        {
+            "check": "only_target_range_modified",
+            "passed": len(out_of_range_diffs) == 0 and len(diffs) > 0,
+            "detail": (
+                f"changed_bytes={len(diffs)} inside "
+                + ", ".join(f"[0x{lo:x}, 0x{hi:x})" for lo, hi in allowed_ranges)
+            ),
+        },
+        {
+            "check": "post_patch_instruction_boundary_valid",
+            "passed": after_site_row is not None and after_site_row["bytes"] == repl_bytes.hex(),
+            "detail": (
+                f"decoded `{after_site_row['mnemonic']} {after_site_row['operands']}`"
+                if after_site_row
+                else "failed to decode replacement at integration site"
+            ),
+        },
+        {
+            "check": "neighboring_instructions_intact",
+            "passed": _check_neighbors_intact(res.before_disassembly, res.after_disassembly, int_va),
+            "detail": "Verified instructions before and after patch site remained aligned and unmodified",
+        },
+    ]
+    if res.extra_regions:
+        extra_ok = all(
+            hashlib.sha256(patched_bytes[int(er["file_offset"], 16) : int(er["file_offset"], 16) + int(er["size"])]).hexdigest()
+            == er["replacement_sha256"]
+            for er in res.extra_regions
+        )
+        post_checks.append(
+            {
+                "check": "extra_cave_payload_written",
+                "passed": extra_ok,
+                "detail": ", ".join(
+                    f"{er['name']} @ {er['address']} ({er['size']} B)" for er in res.extra_regions
+                ),
+            }
+        )
+    res.post_checks = post_checks
+
+    if not all(c["passed"] for c in post_checks):
+        for c in post_checks:
+            if not c["passed"]:
+                res.errors.append(f"Post-patch check failed ({c['check']}): {c['detail']}")
+        return res
+
+    res.verification_stages["3_patch_statically_validated"] = True
+
+    if dry_run:
+        res.success = True
+        return res
+
+    if not output_path:
+        res.errors.append("Output path is required when dry_run is False.")
+        return res
+
+    out_file = Path(output_path).resolve()
+    if out_file == orig_path:
+        res.errors.append("Refusing to overwrite original LK binary in-place; specify a separate output file path.")
+        return res
+
+    bdir = Path(backup_dir).resolve() if backup_dir else (out_file.parent / "backups")
+    bdir.mkdir(parents=True, exist_ok=True)
+    bak_file = bdir / f"{orig_path.stem}_{orig_sha[:8]}.orig.bak"
+    if not bak_file.exists():
+        shutil.copy2(orig_path, bak_file)
+    bak_sha = hashlib.sha256(bak_file.read_bytes()).hexdigest()
+    if bak_sha != orig_sha:
+        res.errors.append(f"Backup verification failed: {bak_file} SHA-256 mismatch.")
+        return res
+    res.backup_path = str(bak_file)
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_bytes(patched_bytes)
+
+    disk_patched = out_file.read_bytes()
+    disk_orig = orig_path.read_bytes()
+    if hashlib.sha256(disk_orig).hexdigest() != orig_sha:
+        res.errors.append("Original binary integrity check failed after write!")
+        return res
+    if hashlib.sha256(disk_patched).hexdigest() != res.patched_sha256:
+        res.errors.append("Written patched binary read-back hash mismatch!")
+        return res
+
+    res.verification_stages["2_patch_generated"] = True
+    res.success = True
+    return res
+
+
+def _check_neighbors_intact(
+    before: List[Dict[str, str]],
+    after: List[Dict[str, str]],
+    site_va: int,
+) -> bool:
+    b_map = {int(r["address"], 16): r["bytes"] for r in before if int(r["address"], 16) != site_va}
+    a_map = {int(r["address"], 16): r["bytes"] for r in after if int(r["address"], 16) != site_va}
+    return b_map == a_map and len(b_map) > 0
+
+
+def export_patch_report_md(result: PatchExecutionResult, output_path: str) -> str:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    mode_str = "DRY-RUN PREVIEW (NO BINARY WRITTEN)" if result.dry_run else "PATCH GENERATED & STATICALLY VALIDATED"
+    st = result.verification_stages
+
+    lines = [
+        "# MediaTek LK Patch Verification Report",
+        "",
+        f"- **Mode:** `{mode_str}`",
+        f"- **Success:** `{result.success}`",
+        f"- **Timestamp (UTC):** `{result.timestamp_utc}`",
+        "",
+        "## 1. File Integrity & Checksums",
+        "",
+        f"- **Original Binary:** `{result.original_path}` (`{result.original_size:,}` bytes)",
+        f"- **Original SHA-256:** `{result.original_sha256}`",
+        f"- **Original MD5:** `{result.original_md5}`",
+        f"- **Automatic Backup:** `{result.backup_path or 'N/A (dry-run)'}`",
+        f"- **Patched Binary:** `{result.output_path or 'N/A (dry-run)'}` (`{result.patched_size or 0:,}` bytes)",
+        f"- **Patched SHA-256:** `{result.patched_sha256 or 'N/A'}`",
+        f"- **Patched MD5:** `{result.patched_md5 or 'N/A'}`",
+        "",
+        "## 2. Patch Site & Byte Modification",
+        "",
+        f"- **Integration VA:** `0x{result.integration_address:08x}`" if result.integration_address is not None else "- **Integration VA:** `UNKNOWN`",
+        f"- **File Offset:** `0x{result.file_offset:x}`" if result.file_offset is not None else "- **File Offset:** `UNKNOWN`",
+        f"- **ISA State:** `{result.isa.value if result.isa else 'UNKNOWN'}`",
+        f"- **Original Bytes:** `{result.original_bytes_hex}`",
+        f"- **Replacement Bytes:** `{result.replacement_bytes_hex}`",
+        f"- **Total Changed Bytes:** `{result.changed_byte_count}`",
+        "",
+        "## 3. Disassembly Comparison (Before vs After)",
+        "",
+        "### Before Patch",
+        "```asm",
+    ]
+    for r in result.before_disassembly:
+        mark = ">>>" if result.integration_address is not None and int(r["address"], 16) == result.integration_address else "   "
+        lines.append(f"{mark} {r['address']}  {r['bytes']:<8}  {r['mnemonic']:<8} {r['operands']}")
+    lines += ["```", "", "### After Patch", "```asm"]
+    for r in result.after_disassembly:
+        mark = ">>>" if result.integration_address is not None and int(r["address"], 16) == result.integration_address else "   "
+        lines.append(f"{mark} {r['address']}  {r['bytes']:<8}  {r['mnemonic']:<8} {r['operands']}")
+    lines += ["```"]
+    if result.extra_regions:
+        lines += ["", "### Extra Patch Regions", "", "| Name | Address | File Offset | Size | Replacement SHA-256 |", "|---|---|---|---|---|"]
+        for er in result.extra_regions:
+            lines.append(
+                f"| `{er['name']}` | `{er['address']}` | `{er['file_offset']}` | `{er['size']}` B | `{er['replacement_sha256']}` |"
+            )
+    lines += ["", "## 4. Static Validation Checks", "", "| Check | Passed | Detail |", "|---|---|---|"]
+    for c in result.post_checks:
+        lines.append(f"| `{c['check']}` | `{c['passed']}` | {c['detail']} |")
+
+    lines += [
+        "",
+        "## 5. Verification Stage Status",
+        "",
+        f"1. **Analysis Completed:** `{st.get('1_analysis_completed', False)}`",
+        f"2. **Patch Generated:** `{st.get('2_patch_generated', False)}`",
+        f"3. **Patch Statically Validated:** `{st.get('3_patch_statically_validated', False)}`",
+        f"4. **Emulator Tested:** `{st.get('4_emulator_tested', False)}` _(Not performed by static tool)_",
+        f"5. **Physical Hardware Boot-Tested:** `{st.get('5_physical_hardware_boot_tested', False)}` _(Not performed by static tool)_",
+    ]
+
+    if result.warnings:
+        lines += ["", "## 6. Warnings & Caveats", ""]
+        for w in result.warnings:
+            lines.append(f"- {w}")
+
+    if result.errors:
+        lines += ["", "## Errors", ""]
+        for e in result.errors:
+            lines.append(f"- {e}")
+
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(out.resolve())

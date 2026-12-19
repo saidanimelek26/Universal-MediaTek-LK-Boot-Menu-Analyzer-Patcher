@@ -1,0 +1,1175 @@
+from __future__ import annotations
+
+import re
+import struct
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+
+from .arch import DisassemblerBackend
+from .models import (
+    AnalysisReport,
+    BootModeVariableInfo,
+    ConfidenceLevel,
+    Evidence,
+    InstructionSet,
+    RegionKind,
+)
+from .regions import AddressSpace
+from .thumb_builder import Thumb2Builder
+
+_BRANCH_TARGET_RE = re.compile(r"#(0x[0-9a-fA-F]+|\d+)$")
+_IMM_RE = re.compile(r"^#(0x[0-9a-fA-F]+|\d+)$")
+_LDR_PC_RE = re.compile(r"^(r\d+|ip|lr|sl|fp|sb),\s*\[pc(?:,\s*#(-?0x[0-9a-fA-F]+|-?\d+))?\]$")
+_ADD_PC_RE = re.compile(r"^(r\d+),\s*pc$")
+_MOV_REG_RE = re.compile(r"^(r\d+),\s*(r\d+)$")
+_MEM_IMM_RE = re.compile(r"^(r\d+),\s*\[(r\d+|ip|sp)(?:,\s*#(-?0x[0-9a-fA-F]+|-?\d+))?\]!?$")
+_MEM_IDX_RE = re.compile(r"^(r\d+),\s*\[(r\d+|ip|sp),\s*(r\d+)(?:,\s*lsl\s*#(\d+))?\]!?$")
+_ALU_IMM_RE = re.compile(r"^(r\d+),\s*(r\d+|sp|pc),\s*#(-?0x[0-9a-fA-F]+|-?\d+)$")
+_ALU_REG_RE = re.compile(r"^(r\d+),\s*(r\d+|sp|pc),\s*(r\d+)$")
+_ALU_IMM8_RE = re.compile(r"^(r\d+),\s*#(-?0x[0-9a-fA-F]+|-?\d+)$")
+
+_MODERN_MARKERS = (
+    "oppo_boot_mode=%d",
+    "load recovery image",
+    "load boot image",
+    "Kernel Enter Normal Boot",
+    "reboot_meta_flag",
+)
+
+
+@dataclass
+class ModernHookInfo:
+    function_addr: int
+    function_name: str
+    site_addr: int
+    original_bytes: bytes
+    original_instruction: str
+    target_addr: int
+    target_name: str
+
+
+@dataclass
+class CodeCave:
+    address: int
+    file_offset: int
+    size: int
+    fill_byte: int
+    region_name: str
+
+
+@dataclass
+class ModernTextMenuPrimitives:
+    supported: bool = False
+    hook: Optional[ModernHookInfo] = None
+    boot_select_va: Optional[int] = None
+    boot_select_name: Optional[str] = None
+    boot_app_init_va: Optional[int] = None
+    storage_loader_va: Optional[int] = None
+    pon_reason_sum_addr: Optional[int] = None
+    video_printf_addr: Optional[int] = None
+    video_clear_addr: Optional[int] = None
+    video_set_cursor_addr: Optional[int] = None
+    backlight_on_addr: Optional[int] = None
+    key_detect_addr: Optional[int] = None
+    key_struct_addr: Optional[int] = None
+    key_up_offset: Optional[int] = None
+    key_down_offset: Optional[int] = None
+    g_boot_mode_addr: Optional[int] = None
+    fastboot_value: int = 0x63
+    recovery_value: int = 2
+    normal_value: int = 0
+    errors: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        def _h(v: Optional[int]) -> Optional[str]:
+            return f"0x{v:08x}" if v is not None else None
+
+        return {
+            "supported": self.supported,
+            "boot_select": _h(self.boot_select_va),
+            "boot_app_init": _h(self.boot_app_init_va),
+            "storage_loader": _h(self.storage_loader_va),
+            "hook_site": _h(self.hook.site_addr if self.hook else None),
+            "pon_reason_sum": _h(self.pon_reason_sum_addr),
+            "video_printf": _h(self.video_printf_addr),
+            "video_clear": _h(self.video_clear_addr),
+            "video_set_cursor": _h(self.video_set_cursor_addr),
+            "backlight_on": _h(self.backlight_on_addr),
+            "key_detect": _h(self.key_detect_addr),
+            "key_struct": _h(self.key_struct_addr),
+            "key_up_offset": self.key_up_offset,
+            "key_down_offset": self.key_down_offset,
+            "g_boot_mode": _h(self.g_boot_mode_addr),
+            "mode_values": {
+                "normal": self.normal_value,
+                "recovery": self.recovery_value,
+                "fastboot": self.fastboot_value,
+            },
+            "errors": self.errors,
+            "notes": self.notes,
+        }
+
+
+@dataclass
+class _MemOp:
+    ins_addr: int
+    mnemonic: str
+    op_str: str
+    kind: str
+    size: int
+    addr: int
+    value: Optional[int]
+    base_reg: str
+    base_value: int
+    offset: int
+    src_reg: Optional[str] = None
+
+
+def _parse_num(text: str) -> Optional[int]:
+    s = text.strip().lstrip("#")
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def _branch_target(op_str: str) -> Optional[int]:
+    m = _BRANCH_TARGET_RE.search(op_str)
+    if not m:
+        return None
+    try:
+        return int(m.group(1), 0)
+    except ValueError:
+        return None
+
+
+def decode_cfg_function(
+    fn_va: int,
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> List[Any]:
+    fn = report.functions.get(fn_va)
+    if fn is None:
+        return []
+    start = fn.address
+    end = fn.end_address
+    queue: Deque[int] = deque([start])
+    blocks: Set[int] = set()
+    decoded: Dict[int, Any] = {}
+    is_thumb = fn.isa == InstructionSet.THUMB
+
+    while queue:
+        block_start = queue.popleft()
+        if block_start in blocks or block_start < start or block_start >= end:
+            continue
+        blocks.add(block_start)
+        cur = block_start
+        while cur < end and cur not in decoded:
+            raw = addr_space.read_bytes(cur, 4)
+            if not raw:
+                break
+            insns = list(disasm.disasm_range(raw, cur, fn.isa, detail=False, count=1))
+            if not insns:
+                break
+            ins = insns[0]
+            mn = ins.mnemonic
+            op = ins.op_str
+            nxt = cur + ins.size
+            if mn in ("bl", "blx"):
+                decoded[cur] = ins
+                cur = nxt
+                continue
+            if mn in ("cbz", "cbnz"):
+                tgt = _branch_target(op)
+                if tgt is not None and start <= tgt < end and tgt not in decoded:
+                    queue.append(tgt)
+                decoded[cur] = ins
+                cur = nxt
+                continue
+            if mn in ("tbb", "tbh"):
+                decoded[cur] = ins
+                break
+            if mn.startswith("b") and not mn.startswith(("bic", "bfi", "bfc")):
+                cond = mn not in ("b", "b.w")
+                tgt = _branch_target(op)
+                decoded[cur] = ins
+                if tgt is not None and start <= tgt < end and tgt not in decoded:
+                    queue.append(tgt)
+                if cond:
+                    cur = nxt
+                    continue
+                break
+            decoded[cur] = ins
+            if (
+                mn in ("bx", "bx.w")
+                or (mn in ("pop", "pop.w") and "pc" in op)
+                or (mn in ("ldr", "ldr.w") and op.startswith("pc,"))
+                or mn == "udf"
+            ):
+                break
+            cur = nxt
+
+    return [decoded[a] for a in sorted(decoded)]
+
+
+def _read_sized(addr_space: AddressSpace, addr: int, size: int) -> Optional[int]:
+    raw = addr_space.read_bytes(addr, size)
+    if raw is None or len(raw) < size:
+        return None
+    if size == 1:
+        return raw[0]
+    if size == 2:
+        return struct.unpack("<H", raw)[0]
+    if size == 4:
+        return struct.unpack("<I", raw)[0]
+    return None
+
+
+def _step_state(
+    vals: Dict[str, int],
+    ins: Any,
+    addr_space: AddressSpace,
+    is_thumb: bool,
+    ops: Optional[List[_MemOp]],
+) -> None:
+    addr = ins.address
+    mn = ins.mnemonic
+    op = ins.op_str.strip()
+
+    if mn in ("bl", "blx"):
+        for r in ("r0", "r1", "r2", "r3", "r12", "lr"):
+            vals.pop(r, None)
+        return
+
+    m = _LDR_PC_RE.match(op)
+    if m and mn in ("ldr", "ldr.w", "ldrb", "ldrh", "ldrsh", "ldrsb", "ldrb.w", "ldrh.w", "ldrsh.w", "ldrsb.w"):
+        imm = int(m.group(2), 0) if m.group(2) else 0
+        pc_base = ((addr + 4) & ~3) + imm if is_thumb else (addr + 8) + imm
+        val = addr_space.read_u32(pc_base)
+        if val is not None:
+            vals[m.group(1)] = val
+        else:
+            vals.pop(m.group(1), None)
+        return
+
+    if mn in ("add", "adds", "add.w") and _ADD_PC_RE.match(op):
+        rd = op.split(",")[0].strip()
+        if rd in vals:
+            vals[rd] = (vals[rd] + addr + (4 if is_thumb else 8)) & 0xFFFFFFFF
+        return
+
+    if mn in ("mov", "movs", "mov.w"):
+        mreg = _MOV_REG_RE.match(op)
+        if mreg:
+            d, src = mreg.group(1), mreg.group(2)
+            if src in vals:
+                vals[d] = vals[src]
+            else:
+                vals.pop(d, None)
+            return
+        mimm = _ALU_IMM8_RE.match(op)
+        if mimm:
+            v = _parse_num(mimm.group(2))
+            if v is not None:
+                vals[mimm.group(1)] = v & 0xFFFFFFFF
+            else:
+                vals.pop(mimm.group(1), None)
+            return
+
+    if mn == "movw" and "," in op:
+        parts = [p.strip() for p in op.split(",")]
+        v = _parse_num(parts[1]) if len(parts) == 2 else None
+        if v is not None:
+            d = parts[0]
+            vals[d] = (vals.get(d, 0) & 0xFFFF0000) | (v & 0xFFFF)
+        return
+
+    if mn == "movt" and "," in op:
+        parts = [p.strip() for p in op.split(",")]
+        v = _parse_num(parts[1]) if len(parts) == 2 else None
+        if v is not None:
+            d = parts[0]
+            vals[d] = ((v & 0xFFFF) << 16) | (vals.get(d, 0) & 0xFFFF)
+        return
+
+    if mn in ("ldr", "ldr.w", "ldrb", "ldrh", "ldrsh", "ldrsb", "ldrb.w", "ldrh.w", "ldrsh.w", "ldrsb.w"):
+        m_imm = _MEM_IMM_RE.match(op)
+        if m_imm:
+            rt, rn = m_imm.group(1), m_imm.group(2)
+            imm = int(m_imm.group(3), 0) if m_imm.group(3) else 0
+            size = 1 if mn.startswith(("ldrb", "ldrsb")) else 2 if mn.startswith(("ldrh", "ldrsh")) else 4
+            base_val = vals.get(rn)
+            if base_val is not None:
+                target = (base_val + imm) & 0xFFFFFFFF
+                val = _read_sized(addr_space, target, size)
+                if ops is not None:
+                    ops.append(_MemOp(addr, mn, op, "read", size, target, val, rn, base_val, imm))
+                if val is not None:
+                    vals[rt] = val
+                else:
+                    vals.pop(rt, None)
+            else:
+                vals.pop(rt, None)
+            return
+        m_idx = _MEM_IDX_RE.match(op)
+        if m_idx:
+            rt, rn, rm = m_idx.group(1), m_idx.group(2), m_idx.group(3)
+            shift = int(m_idx.group(4)) if m_idx.group(4) else 0
+            base_val = vals.get(rn)
+            idx_val = vals.get(rm)
+            if base_val is not None and idx_val is not None:
+                off = (idx_val << shift) & 0xFFFFFFFF
+                target = (base_val + off) & 0xFFFFFFFF
+                val = _read_sized(addr_space, target, 4)
+                if ops is not None:
+                    ops.append(_MemOp(addr, mn, op, "read", 4, target, val, rn, base_val, off))
+                if val is not None:
+                    vals[rt] = val
+                else:
+                    vals.pop(rt, None)
+            else:
+                vals.pop(rt, None)
+            return
+
+    if mn in ("str", "str.w", "strb", "strh", "strb.w", "strh.w"):
+        m_imm = _MEM_IMM_RE.match(op)
+        if m_imm:
+            rt, rn = m_imm.group(1), m_imm.group(2)
+            imm = int(m_imm.group(3), 0) if m_imm.group(3) else 0
+            size = 1 if mn.startswith("strb") else 2 if mn.startswith("strh") else 4
+            base_val = vals.get(rn)
+            if base_val is not None and ops is not None:
+                target = (base_val + imm) & 0xFFFFFFFF
+                ops.append(
+                    _MemOp(addr, mn, op, "write", size, target, vals.get(rt), rn, base_val, imm, src_reg=rt)
+                )
+            return
+        m_idx = _MEM_IDX_RE.match(op)
+        if m_idx:
+            rt, rn, rm = m_idx.group(1), m_idx.group(2), m_idx.group(3)
+            shift = int(m_idx.group(4)) if m_idx.group(4) else 0
+            base_val = vals.get(rn)
+            idx_val = vals.get(rm)
+            if base_val is not None and idx_val is not None and ops is not None:
+                off = (idx_val << shift) & 0xFFFFFFFF
+                target = (base_val + off) & 0xFFFFFFFF
+                ops.append(
+                    _MemOp(addr, mn, op, "write", 4, target, vals.get(rt), rn, base_val, off, src_reg=rt)
+                )
+            return
+
+    if mn in ("pop", "pop.w"):
+        for r in re.findall(r"r\d+", op):
+            vals.pop(r, None)
+        return
+
+    if mn.startswith(("b", "cb", "tb", "udf", "nop", "dmb", "dsb", "isb", "svc", "bkpt", "it")):
+        return
+
+    m_add_imm = _ALU_IMM_RE.match(op)
+    if mn in ("add", "adds", "add.w", "sub", "subs", "sub.w") and m_add_imm:
+        d, rn, imm_txt = m_add_imm.group(1), m_add_imm.group(2), m_add_imm.group(3)
+        imm = int(imm_txt, 0)
+        base_val = vals.get(rn)
+        if base_val is not None:
+            vals[d] = (base_val + imm if mn.startswith("add") else base_val - imm) & 0xFFFFFFFF
+        else:
+            vals.pop(d, None)
+        return
+
+    m_add_reg = _ALU_REG_RE.match(op)
+    if mn in ("add", "adds", "add.w", "sub", "subs", "sub.w") and m_add_reg:
+        d, rn, rm = m_add_reg.group(1), m_add_reg.group(2), m_add_reg.group(3)
+        a = vals.get(rn)
+        b = vals.get(rm)
+        if a is not None and b is not None:
+            vals[d] = (a + b if mn.startswith("add") else a - b) & 0xFFFFFFFF
+        else:
+            vals.pop(d, None)
+        return
+
+    m_add8 = re.match(r"^(r\d+),\s*#(-?0x[0-9a-fA-F]+|-?\d+)$", op)
+    if mn in ("adds", "add", "subs", "sub") and m_add8:
+        d = m_add8.group(1)
+        imm = int(m_add8.group(2), 0)
+        if d in vals:
+            vals[d] = (vals[d] + imm if mn.startswith("add") else vals[d] - imm) & 0xFFFFFFFF
+        return
+
+    if mn in ("ldm", "ldmia", "ldm.w", "ldmia.w"):
+        for r in re.findall(r"r\d+", op.split(",", 1)[1] if "," in op else ""):
+            vals.pop(r, None)
+        return
+
+    if op:
+        first = op.split(",")[0].strip()
+        if re.match(r"^r\d+$", first) and mn not in (
+            "str",
+            "str.w",
+            "strb",
+            "strh",
+            "ldr",
+            "ldr.w",
+            "ldrb",
+            "ldrh",
+            "ldrsb",
+            "ldrsh",
+            "ldrb.w",
+            "ldrh.w",
+            "ldrsh.w",
+            "ldrsb.w",
+        ):
+            vals.pop(first, None)
+
+
+def _block_is_cond_branch(mn: str) -> bool:
+    if mn in ("bl", "blx", "b", "b.w", "bx", "bx.w"):
+        return False
+    if mn.startswith(("bic", "bfi", "bfc", "bkpt")):
+        return False
+    return mn.startswith("b")
+
+
+def _block_ends_flow(mn: str, op: str) -> bool:
+    if mn in ("b", "b.w", "bx", "bx.w", "tbb", "tbh", "udf"):
+        return True
+    if mn in ("pop", "pop.w") and "pc" in op:
+        return True
+    if mn in ("ldr", "ldr.w") and op.startswith("pc,"):
+        return True
+    return False
+
+
+def analyze_function_dataflow(
+    fn_va: int,
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Tuple[List[_MemOp], Dict[int, Dict[str, int]]]:
+    fn = report.functions.get(fn_va)
+    if fn is None:
+        return [], {}
+    insns = decode_cfg_function(fn_va, report, addr_space, disasm)
+    if not insns:
+        return [], {}
+    is_thumb = fn.isa == InstructionSet.THUMB
+    by_addr = {i.address: i for i in insns}
+    idx_by_addr = {i.address: idx for idx, i in enumerate(insns)}
+    leaders: Set[int] = {insns[0].address}
+    for idx, ins in enumerate(insns):
+        mn = ins.mnemonic
+        op = ins.op_str
+        tgt = _branch_target(op)
+        if mn in ("cbz", "cbnz") or _block_is_cond_branch(mn):
+            if tgt is not None and tgt in by_addr:
+                leaders.add(tgt)
+            if idx + 1 < len(insns):
+                leaders.add(insns[idx + 1].address)
+        elif mn in ("b", "b.w") or _block_ends_flow(mn, op):
+            if mn in ("b", "b.w") and tgt is not None and tgt in by_addr:
+                leaders.add(tgt)
+            if idx + 1 < len(insns):
+                leaders.add(insns[idx + 1].address)
+
+    blocks: List[Dict[str, Any]] = []
+    cur_block: Optional[Dict[str, Any]] = None
+    for ins in insns:
+        if ins.address in leaders or cur_block is None:
+            cur_block = {"leader": ins.address, "insns": [], "succs": []}
+            blocks.append(cur_block)
+        cur_block["insns"].append(ins)
+    block_by_leader = {b["leader"]: b for b in blocks}
+
+    for bi, blk in enumerate(blocks):
+        last = blk["insns"][-1]
+        mn = last.mnemonic
+        op = last.op_str
+        tgt = _branch_target(op)
+        next_leader = blocks[bi + 1]["leader"] if bi + 1 < len(blocks) else None
+        succs: List[int] = []
+        if mn in ("cbz", "cbnz") or _block_is_cond_branch(mn):
+            if tgt is not None and tgt in block_by_leader:
+                succs.append(tgt)
+            if next_leader is not None:
+                succs.append(next_leader)
+        elif mn in ("b", "b.w"):
+            if tgt is not None and tgt in block_by_leader:
+                succs.append(tgt)
+        elif _block_ends_flow(mn, op):
+            succs = []
+        else:
+            if next_leader is not None:
+                succs.append(next_leader)
+        blk["succs"] = succs
+
+    entry_leader = blocks[0]["leader"]
+    in_states: Dict[int, Optional[Dict[str, int]]] = {b["leader"]: None for b in blocks}
+    in_states[entry_leader] = {}
+    for _ in range(120):
+        changed = False
+        for blk in blocks:
+            st = in_states.get(blk["leader"])
+            if st is None:
+                continue
+            cur = dict(st)
+            for ins in blk["insns"]:
+                _step_state(cur, ins, addr_space, is_thumb, None)
+            for succ in blk["succs"]:
+                if succ not in block_by_leader:
+                    continue
+                old = in_states.get(succ)
+                if old is None:
+                    merged = dict(cur)
+                else:
+                    merged = {k: v for k, v in old.items() if k in cur and cur[k] == v}
+                if old is None or merged != old:
+                    in_states[succ] = merged
+                    changed = True
+        if not changed:
+            break
+
+    ops: List[_MemOp] = []
+    snapshots: Dict[int, Dict[str, int]] = {}
+    for blk in blocks:
+        st = in_states.get(blk["leader"])
+        if st is None:
+            continue
+        cur = dict(st)
+        for ins in blk["insns"]:
+            snapshots[ins.address] = dict(cur)
+            _step_state(cur, ins, addr_space, is_thumb, ops)
+    return ops, snapshots
+
+
+def is_modern_oppo_lk(report: AnalysisReport) -> bool:
+    for se in report.strings:
+        low = se.value.lower()
+        for marker in _MODERN_MARKERS:
+            if marker.lower() in low:
+                return True
+    return False
+
+
+def check_bss_range(report: AnalysisReport, addr: int) -> bool:
+    for region in report.regions:
+        if region.kind == RegionKind.BSS:
+            return region.vaddr <= addr < region.vaddr + region.size
+    return False
+
+
+def discover_modern_hook(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    boot_select_va: Optional[int],
+) -> Optional[ModernHookInfo]:
+    if boot_select_va is None or boot_select_va not in report.functions:
+        return None
+    fn = report.functions[boot_select_va]
+    insns = decode_cfg_function(boot_select_va, report, addr_space, disasm)
+    if not insns:
+        return None
+    ins_by_addr = {i.address: i for i in insns}
+    candidates: List[ModernHookInfo] = []
+    for idx, ins in enumerate(insns):
+        if ins.mnemonic != "bl":
+            continue
+        tgt = _branch_target(ins.op_str)
+        if tgt is None or tgt not in report.functions:
+            continue
+        tfn = report.functions[tgt]
+        if not (
+            "pon_reason_sum" in tfn.name.lower()
+            or any(
+                "pon_reason_sum" in s.lower() or "will go to recovery" in s.lower()
+                for s in tfn.string_refs
+            )
+        ):
+            continue
+        if ins.size != 4:
+            continue
+        raw = addr_space.read_bytes(ins.address, ins.size)
+        if not raw:
+            continue
+        next_ins = ins_by_addr.get(ins.address + ins.size)
+        next_is_cmp = bool(next_ins is not None and next_ins.mnemonic.startswith("cmp"))
+        candidates.append(
+            ModernHookInfo(
+                function_addr=boot_select_va,
+                function_name=fn.name,
+                site_addr=ins.address,
+                original_bytes=raw,
+                original_instruction=f"{ins.mnemonic} {ins.op_str}".strip(),
+                target_addr=tgt,
+                target_name=tfn.name,
+            )
+        )
+        if next_is_cmp:
+            return candidates[-1]
+    return candidates[0] if candidates else None
+
+
+def discover_modern_boot_mode_variable(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    boot_select_va: Optional[int] = None,
+    app_init_va: Optional[int] = None,
+    storage_loader_va: Optional[int] = None,
+) -> Optional[BootModeVariableInfo]:
+    role_map = {f.role: f for f in report.subsystem_findings}
+    if boot_select_va is None and "boot_mode_select" in role_map:
+        boot_select_va = role_map["boot_mode_select"].address
+    if app_init_va is None and "boot_app_init" in role_map:
+        app_init_va = role_map["boot_app_init"].address
+    if storage_loader_va is None and "boot_linux_from_storage" in role_map:
+        storage_loader_va = role_map["boot_linux_from_storage"].address
+    if boot_select_va is None or boot_select_va not in report.functions:
+        return None
+
+    ops, _snapshots = analyze_function_dataflow(boot_select_va, report, addr_space, disasm)
+    if not ops:
+        return None
+
+    candidate_scores: Dict[int, Tuple[int, int, int, int]] = {}
+    slot_for_var: Dict[int, int] = {}
+    for e in ops:
+        if e.kind == "read" and e.size == 4 and e.value is not None:
+            if addr_space.contains_va(e.addr) and check_bss_range(report, e.value):
+                writes = [
+                    w
+                    for w in ops
+                    if w.kind == "write"
+                    and w.base_value == e.value
+                    and w.offset == 0
+                    and w.value is not None
+                    and w.value in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x63, 0x64)
+                ]
+                reads = [
+                    r
+                    for r in ops
+                    if r.kind == "read"
+                    and r.base_value == e.value
+                    and r.offset == 0
+                    and r.addr == e.value
+                ]
+                score = len(writes) * 3 + len(reads)
+                if score > 0:
+                    prev = candidate_scores.get(e.value, (0, 0, 0, 0))
+                    if score > prev[0]:
+                        candidate_scores[e.value] = (score, len(writes), len(reads), e.addr)
+                    slot_for_var.setdefault(e.value, e.addr)
+
+    if not candidate_scores:
+        return None
+    var_addr, best = max(candidate_scores.items(), key=lambda kv: kv[1][0])
+    if best[0] < 2:
+        return None
+    writes = [
+        w
+        for w in ops
+        if w.kind == "write"
+        and w.base_value == var_addr
+        and w.offset == 0
+        and w.value is not None
+        and w.value in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x63, 0x64)
+    ]
+    write_values = {int(w.value) for w in writes if w.value is not None}
+    fastboot_value = 0x63 if 0x63 in write_values else None
+    recovery_value = 2 if 2 in write_values else None
+
+    readers: Set[int] = set()
+    for fva in (app_init_va, storage_loader_va):
+        if fva is not None and fva in report.functions:
+            readers.add(fva)
+    writers = {boot_select_va}
+
+    ev_list: List[Evidence] = []
+    slot_addr = slot_for_var.get(var_addr)
+    if slot_addr is not None:
+        ev_list.append(
+            Evidence(
+                "modern_got_boot_mode_slot",
+                f"Boot mode selector 0x{boot_select_va:08x} resolves GOT slot 0x{slot_addr:08x} to runtime variable 0x{var_addr:08x}",
+                slot_addr,
+                0.9,
+            )
+        )
+    if writes:
+        ev_list.append(
+            Evidence(
+                "modern_boot_mode_write",
+                f"Modern boot mode selector 0x{boot_select_va:08x} writes mode values {sorted(write_values)} to 0x{var_addr:08x}",
+                writes[0].ins_addr,
+                0.95,
+            )
+        )
+    for r in ops:
+        if r.kind == "read" and r.base_value == var_addr and r.offset == 0 and r.addr == var_addr:
+            ev_list.append(
+                Evidence(
+                    "modern_boot_mode_read",
+                    f"Modern boot mode selector reads 0x{var_addr:08x}",
+                    r.ins_addr,
+                    0.8,
+                )
+            )
+            break
+
+    info = BootModeVariableInfo(
+        ref_address=slot_addr,
+        variable_address=var_addr,
+        confidence=ConfidenceLevel.CONFIRMED if (writes and len(readers) >= 1) else ConfidenceLevel.INFERRED,
+        normal_value=0,
+        fastboot_value=fastboot_value,
+        recovery_value=recovery_value,
+        download_value=None,
+        writer_functions=sorted(writers),
+        reader_functions=sorted(readers),
+        evidence=ev_list,
+    )
+    return info
+
+
+def _role_address(report: AnalysisReport, role: str) -> Optional[int]:
+    for f in report.subsystem_findings:
+        if f.role == role:
+            return f.address
+    return None
+
+
+def _find_video_primitives(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    fastboot_va = _role_address(report, "fastboot_init")
+    if fastboot_va is None or fastboot_va not in report.functions:
+        for va, fn in report.functions.items():
+            if fn.name.lower() == "fastboot_init":
+                fastboot_va = va
+                break
+    if fastboot_va is None or fastboot_va not in report.functions:
+        return None, None, None
+
+    banner_src: Optional[int] = None
+    for xr in report.xrefs:
+        if xr.source_func != fastboot_va:
+            continue
+        if xr.xref_type.value != "STRING_REF":
+            continue
+        low = xr.target_preview.lower()
+        if "fastboot" in low and "mode]" in low:
+            banner_src = xr.source_addr
+            break
+    if banner_src is None:
+        return None, None, None
+
+    insns = decode_cfg_function(fastboot_va, report, addr_space, disasm)
+    if not insns:
+        return None, None, None
+    calls: List[Tuple[int, int]] = []
+    for ins in insns:
+        if ins.mnemonic in ("bl", "blx"):
+            tgt = _branch_target(ins.op_str)
+            if tgt is not None:
+                calls.append((ins.address, tgt))
+    after = [c for c in calls if c[0] >= banner_src and (c[0] - banner_src) <= 16]
+    if not after:
+        after = [c for c in calls if c[0] > banner_src]
+    if not after:
+        return None, None, None
+    vid_addr, printf_addr = after[0]
+    before = [c for c in calls if c[0] < vid_addr]
+    if len(before) < 3:
+        return printf_addr, None, None
+    set_cursor_addr = before[-1][1]
+    clear_addr = before[-3][1]
+    return printf_addr, clear_addr, set_cursor_addr
+
+
+def _find_backlight_on(report: AnalysisReport) -> Optional[int]:
+    best: Optional[int] = None
+    for se in report.strings:
+        low = se.value.lower()
+        if "backlight_on" not in low and "backlight on:level" not in low:
+            continue
+        for fva in se.xref_functions:
+            if fva in report.functions:
+                return fva
+        if best is None and se.xref_functions:
+            for fva in se.xref_functions:
+                if fva in report.functions:
+                    best = fva
+    role_ui = _role_address(report, "charging_display_ui")
+    return best or role_ui
+
+
+def _payload_code_scan_bounds(report: AnalysisReport, addr_space: AddressSpace) -> Tuple[int, int]:
+    base = addr_space.base_address
+    payload_len = len(addr_space.payload)
+    code_kinds = {
+        RegionKind.CODE_ARM,
+        RegionKind.CODE_THUMB,
+        RegionKind.CODE_MIXED,
+        RegionKind.CODE_AARCH64,
+    }
+    lows: List[int] = []
+    highs: List[int] = []
+    for region in report.regions:
+        if region.kind not in code_kinds:
+            continue
+        lo = region.vaddr - base
+        hi = lo + region.size
+        lows.append(max(0, lo))
+        highs.append(min(payload_len, hi))
+    if not lows or not highs:
+        return 0, payload_len
+    return min(lows), max(highs)
+
+
+def _find_key_struct_and_offsets(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    boot_select_va: Optional[int],
+    key_detect_addr: Optional[int],
+) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    if boot_select_va is None or boot_select_va not in report.functions:
+        return None, None, None
+    insns = decode_cfg_function(boot_select_va, report, addr_space, disasm)
+    if not insns:
+        return None, None, None
+    ops, _snapshots = analyze_function_dataflow(boot_select_va, report, addr_space, disasm)
+    calls = [
+        (ins.address, _branch_target(ins.op_str))
+        for ins in insns
+        if ins.mnemonic in ("bl", "blx")
+    ]
+
+    key_up: Optional[int] = None
+    key_struct: Optional[int] = None
+    ldrh_events = [e for e in ops if e.kind == "read" and e.size == 2 and e.mnemonic.startswith("ldrh")]
+    for call_addr, tgt in calls:
+        if key_detect_addr is not None and tgt != key_detect_addr:
+            continue
+        near = [e for e in ldrh_events if 0 < call_addr - e.ins_addr <= 12]
+        if not near:
+            continue
+        e = near[-1]
+        if e.base_value is not None:
+            key_struct = e.base_value
+            key_up = e.offset
+            break
+
+    if key_struct is None or key_up is None:
+        return None, None, None
+
+    offsets: Set[int] = set()
+    base_va = addr_space.base_address
+    payload = addr_space.payload
+    scan_lo, scan_hi = _payload_code_scan_bounds(report, addr_space)
+    scan_lo = max(0, scan_lo)
+    scan_hi = min(len(payload) - 12, scan_hi)
+    for off in range(scan_lo, scan_hi, 2):
+        hw1 = struct.unpack_from("<H", payload, off)[0]
+        if (hw1 & 0xFFF0) != 0xF8B0:
+            continue
+        hw2 = struct.unpack_from("<H", payload, off + 2)[0]
+        imm = hw2 & 0xFFF
+        if imm == 0:
+            continue
+        a = base_va + off
+        tail = payload[off + 4 : off + 4 + 10]
+        for t in disasm.disasm_range(tail, a + 4, InstructionSet.THUMB, detail=False, count=4):
+            if t.mnemonic in ("bl", "blx") and _branch_target(t.op_str) is not None:
+                tgt = _branch_target(t.op_str)
+                if key_detect_addr is not None and tgt == key_detect_addr:
+                    offsets.add(imm)
+                break
+            if t.mnemonic.startswith("b"):
+                break
+
+    key_down: Optional[int] = None
+    others = [o for o in offsets if o != key_up]
+    if others:
+        others.sort(key=lambda o: (abs(o - key_up), o))
+        key_down = others[0]
+    else:
+        key_down = key_up + 4
+    return key_struct, key_up, key_down
+
+
+def discover_modern_text_menu_primitives(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> ModernTextMenuPrimitives:
+    prim = ModernTextMenuPrimitives()
+    role_map = {f.role: f for f in report.subsystem_findings}
+    boot_select_va = role_map["boot_mode_select"].address if "boot_mode_select" in role_map else None
+    app_init_va = role_map["boot_app_init"].address if "boot_app_init" in role_map else None
+    storage_va = role_map["boot_linux_from_storage"].address if "boot_linux_from_storage" in role_map else None
+    prim.boot_select_va = boot_select_va
+    prim.boot_select_name = role_map["boot_mode_select"].function_name if "boot_mode_select" in role_map else None
+    prim.boot_app_init_va = app_init_va
+    prim.storage_loader_va = storage_va
+
+    if not is_modern_oppo_lk(report):
+        prim.errors.append("Image does not match the modern MediaTek/OPPO boot flow profile.")
+        return prim
+
+    hook = discover_modern_hook(report, addr_space, disasm, boot_select_va)
+    if hook is None:
+        prim.errors.append("Modern boot-mode selector normal-boot hook (pon_reason_sum call) not found.")
+        return prim
+    prim.hook = hook
+    prim.pon_reason_sum_addr = hook.target_addr
+
+    bm = discover_modern_boot_mode_variable(
+        report,
+        addr_space,
+        disasm,
+        boot_select_va=boot_select_va,
+        app_init_va=app_init_va,
+        storage_loader_va=storage_va,
+    )
+    if bm is None or bm.variable_address is None:
+        prim.errors.append("Modern g_boot_mode storage variable could not be resolved.")
+    else:
+        prim.g_boot_mode_addr = bm.variable_address
+        if bm.fastboot_value is not None:
+            prim.fastboot_value = bm.fastboot_value
+        if bm.recovery_value is not None:
+            prim.recovery_value = bm.recovery_value
+
+    printf_addr, clear_addr, cursor_addr = _find_video_primitives(report, addr_space, disasm)
+    prim.video_printf_addr = printf_addr
+    prim.video_clear_addr = clear_addr
+    prim.video_set_cursor_addr = cursor_addr
+    if printf_addr is None or clear_addr is None or cursor_addr is None:
+        prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
+
+    prim.backlight_on_addr = _find_backlight_on(report)
+    if prim.backlight_on_addr is None:
+        prim.errors.append("Backlight enable function not verified.")
+
+    key_detect_va = role_map["key_detect"].address if "key_detect" in role_map else None
+    if key_detect_va is None:
+        for va, fn in report.functions.items():
+            if any("mtk detect key" in s.lower() or "key %d is pressed" in s.lower() for s in fn.string_refs):
+                key_detect_va = va
+                break
+    prim.key_detect_addr = key_detect_va
+    if key_detect_va is None:
+        prim.errors.append("Hardware key detection routine not verified.")
+    else:
+        key_struct, key_up, key_down = _find_key_struct_and_offsets(
+            report, addr_space, disasm, boot_select_va, key_detect_va
+        )
+        prim.key_struct_addr = key_struct
+        prim.key_up_offset = key_up
+        prim.key_down_offset = key_down
+        if key_struct is None or key_up is None or key_down is None:
+            prim.errors.append("Volume key map offsets/pointer could not be resolved.")
+
+    prim.supported = len(prim.errors) == 0
+    if prim.supported:
+        prim.notes.append(
+            f"Modern boot selector 0x{(boot_select_va or 0):08x} normal-boot handoff at 0x{hook.site_addr:08x} "
+            f"calls pon_reason_sum; injected text menu preserves the original pon_reason_sum result path."
+        )
+        prim.notes.append(
+            f"Menu writes g_boot_mode at 0x{(prim.g_boot_mode_addr or 0):08x}: "
+            f"Recovery={prim.recovery_value}, Fastboot=0x{prim.fastboot_value:x}, Normal={prim.normal_value}."
+        )
+    return prim
+
+
+def iter_code_caves(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    min_size: int,
+) -> List[CodeCave]:
+    caves: List[CodeCave] = []
+    payload = addr_space.payload
+    base = addr_space.base_address
+    code_kinds = {
+        RegionKind.CODE_ARM,
+        RegionKind.CODE_THUMB,
+        RegionKind.CODE_MIXED,
+        RegionKind.CODE_AARCH64,
+        RegionKind.RODATA,
+    }
+    for region in report.regions:
+        if region.kind not in code_kinds:
+            continue
+        if region.vaddr < base:
+            continue
+        start_off = region.vaddr - base
+        end_off = min(len(payload), start_off + region.size)
+        if start_off < 0 or start_off >= end_off:
+            continue
+        for fill_byte in (0x00, 0xFF):
+            i = start_off
+            while i < end_off:
+                if payload[i] != fill_byte:
+                    i += 1
+                    continue
+                j = i
+                while j < end_off and payload[j] == fill_byte:
+                    j += 1
+                aligned = (i + 3) & ~3
+                usable = j - aligned
+                if usable >= min_size:
+                    va = base + aligned
+                    foff = addr_space.va_to_file_offset(va)
+                    if foff is not None:
+                        caves.append(
+                            CodeCave(
+                                address=va,
+                                file_offset=foff,
+                                size=usable,
+                                fill_byte=fill_byte,
+                                region_name=region.name,
+                            )
+                        )
+                i = j
+    caves.sort(key=lambda c: (0 if c.fill_byte == 0 else 1, -c.size, c.address))
+    return caves
+
+
+def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int) -> bytes:
+    if not prim.supported:
+        raise ValueError("Modern text menu primitives are not ready.")
+    for required in (
+        prim.pon_reason_sum_addr,
+        prim.video_printf_addr,
+        prim.video_clear_addr,
+        prim.video_set_cursor_addr,
+        prim.backlight_on_addr,
+        prim.key_detect_addr,
+        prim.key_struct_addr,
+        prim.key_up_offset,
+        prim.key_down_offset,
+        prim.g_boot_mode_addr,
+    ):
+        if required is None:
+            raise ValueError("Missing modern text menu primitive address.")
+
+    b = Thumb2Builder(base_va)
+    b.push16(0x70, lr=True)
+    b.bl_abs(prim.pon_reason_sum_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "ret_raw")
+    b.movs_imm(0, 0xFF)
+    b.bl_abs(prim.backlight_on_addr)
+    b.ldr_lit(4, prim.key_struct_addr)
+    b.movs_imm(5, 0)
+
+    b.label("draw")
+    b.bl_abs(prim.video_clear_addr)
+    b.movs_imm(0, 0)
+    b.movs_imm(1, 0)
+    b.bl_abs(prim.video_set_cursor_addr)
+    b.ldr_label(0, "str_hdr")
+    b.bl_abs(prim.video_printf_addr)
+    b.cmp_imm(5, 0)
+    b.bcc_label(0, "draw_rec")
+    b.cmp_imm(5, 1)
+    b.bcc_label(0, "draw_fb")
+    b.ldr_label(0, "str_norm_sel")
+    b.bl_abs(prim.video_printf_addr)
+    b.ldr_label(0, "str_rec_un")
+    b.bl_abs(prim.video_printf_addr)
+    b.ldr_label(0, "str_fb_un")
+    b.bl_abs(prim.video_printf_addr)
+    b.b_label("poll")
+
+    b.label("draw_rec")
+    b.ldr_label(0, "str_rec_sel")
+    b.bl_abs(prim.video_printf_addr)
+    b.ldr_label(0, "str_fb_un")
+    b.bl_abs(prim.video_printf_addr)
+    b.ldr_label(0, "str_norm_un")
+    b.bl_abs(prim.video_printf_addr)
+    b.b_label("poll")
+
+    b.label("draw_fb")
+    b.ldr_label(0, "str_rec_un")
+    b.bl_abs(prim.video_printf_addr)
+    b.ldr_label(0, "str_fb_sel")
+    b.bl_abs(prim.video_printf_addr)
+    b.ldr_label(0, "str_norm_un")
+    b.bl_abs(prim.video_printf_addr)
+
+    b.label("poll")
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "on_up")
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "on_down")
+    b.b_label("poll")
+
+    b.label("on_up")
+    b.label("wait_up")
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "wait_up")
+    b.adds_imm(5, 1)
+    b.cmp_imm(5, 3)
+    b.bcc_label(1, "draw")
+    b.movs_imm(5, 0)
+    b.b_label("draw")
+
+    b.label("on_down")
+    b.label("wait_down")
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "wait_down")
+    b.cmp_imm(5, 0)
+    b.bcc_label(0, "set_rec")
+    b.cmp_imm(5, 1)
+    b.bcc_label(0, "set_fb")
+    b.movs_imm(3, prim.normal_value)
+    b.b_label("write_mode")
+
+    b.label("set_rec")
+    b.movs_imm(3, prim.recovery_value)
+    b.b_label("write_mode")
+
+    b.label("set_fb")
+    b.movs_imm(3, prim.fastboot_value)
+
+    b.label("write_mode")
+    b.ldr_lit(2, prim.g_boot_mode_addr)
+    b.str_imm(3, 2, 0)
+    b.movs_imm(0, 0)
+
+    b.label("ret_raw")
+    b.pop16(0x70, pc=True)
+
+    b.align4()
+    strings = [
+        ("str_hdr", b"Select Boot Mode:\n[VOLUME_UP to select.  VOLUME_DOWN is OK.]\n\n"),
+        ("str_rec_sel", b" > [Recovery Mode]\n"),
+        ("str_rec_un", b"   [Recovery Mode]\n"),
+        ("str_fb_sel", b" > [Fastboot Mode]\n"),
+        ("str_fb_un", b"   [Fastboot Mode]\n"),
+        ("str_norm_sel", b" > [Normal Boot]\n"),
+        ("str_norm_un", b"   [Normal Boot]\n"),
+    ]
+    for label, data in strings:
+        b.align4()
+        b.label(label)
+        b.emit_bytes_raw(data + b"\x00")
+
+    return b.finalize()
