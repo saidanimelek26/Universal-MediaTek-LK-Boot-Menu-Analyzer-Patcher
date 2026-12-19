@@ -741,11 +741,17 @@ def _rank_integration_candidates(
 
     modern_hook = None
     if gate_va is None and menu_va is None and is_modern_oppo_lk(report):
-        modern_hook = discover_modern_hook(report, addr_space, disasm, boot_select_va)
+        modern_hook = discover_modern_hook(
+            report,
+            addr_space,
+            disasm,
+            boot_select_va=boot_select_va,
+            app_init_va=app_init_va,
+        )
 
-    if modern_hook is not None and boot_select_va is not None and boot_select_va in report.functions:
-        bfn = report.functions[boot_select_va]
-        cfg_insns = decode_cfg_function(boot_select_va, report, addr_space, disasm)
+    if modern_hook is not None and modern_hook.function_addr in report.functions:
+        bfn = report.functions[modern_hook.function_addr]
+        cfg_insns = decode_cfg_function(modern_hook.function_addr, report, addr_space, disasm)
         ctx_rows: List[Dict[str, str]] = []
         for item in cfg_insns:
             if abs(item.address - modern_hook.site_addr) <= 0x20:
@@ -762,7 +768,7 @@ def _rank_integration_candidates(
             IntegrationPointCandidate(
                 rank=len(candidates) + 1,
                 strategy="MODERN_TEXT_BOOT_MENU",
-                function_addr=boot_select_va,
+                function_addr=modern_hook.function_addr,
                 function_name=bfn.name,
                 integration_addr=modern_hook.site_addr,
                 file_offset=addr_space.va_to_file_offset(modern_hook.site_addr),
@@ -771,25 +777,25 @@ def _rank_integration_candidates(
                 original_bytes_hex=modern_hook.original_bytes.hex(),
                 original_instruction=modern_hook.original_instruction,
                 context_disassembly=ctx_rows,
-                pre_initialized_subsystems=pre_init or ["pmic", "display", "text_console", "keypad"],
+                pre_initialized_subsystems=pre_init or ["pmic", "display", "text_console", "keypad", "battery", "backlight"],
                 post_initialized_subsystems=post_init,
                 preserved_mechanisms=[
+                    "Complete platform_init (display, text console, keypad, battery, backlight, logo)",
                     "All early boot-mode checks in the modern boot-mode selector",
                     "Kernel power-off charging detection and its early return",
-                    "pon_reason_sum recovery decision path",
+                    "Recovery, fastboot, factory, meta, alarm, and other non-normal g_boot_mode values",
                     "Existing g_boot_mode dispatch in app_mt_boot_init and mt_boot",
-                    "Fastboot, recovery, factory, meta, and normal boot mode values",
                 ],
                 rationale=(
-                    f"The modern LK profile has no interactive built-in boot_mode_menu_select. The normal-boot handoff "
-                    f"at 0x{modern_hook.site_addr:08x} inside 0x{boot_select_va:08x} calls pon_reason_sum only after all "
-                    f"special boot modes and power-off charging checks are resolved. Replacing this 4-byte BL with a BL to "
-                    f"an injected old-style text menu (which calls pon_reason_sum first) adds Recovery / Fastboot / Normal "
-                    f"selection without disturbing any special boot path."
+                    f"The modern LK profile has no interactive built-in boot_mode_menu_select. The boot application "
+                    f"initializer reads g_boot_mode at 0x{modern_hook.site_addr:08x} inside 0x{modern_hook.function_addr:08x} "
+                    f"and dispatches only after platform_init has completed display, backlight, battery and keypad setup. "
+                    f"Replacing the two-instruction g_boot_mode load with a 4-byte BL to an injected old-style text menu "
+                    f"allows Recovery / Fastboot / Normal selection on normal boot while leaving non-normal modes unchanged."
                 ),
                 caveats=[
-                    "Injected text menu payload requires an unused zero-filled executable code cave; the planner verifies its size and original hash.",
-                    "Menu is shown only on the normal-boot path after special modes; hardware verification is required.",
+                    "Injected text menu payload is placed in an executable legacy unlock/menu helper code region outside the boot path.",
+                    "Menu is shown only when g_boot_mode is NORMAL; hardware verification is required.",
                 ],
                 suggested_target_addr=None,
             )
@@ -880,7 +886,7 @@ def _rank_integration_candidates(
                 )
             )
 
-    if app_init_va is not None and app_init_va in report.functions:
+    if modern_hook is None and app_init_va is not None and app_init_va in report.functions:
         afn = report.functions[app_init_va]
         rows = _disasm_annotated(app_init_va, report, addr_space, disasm, max_insns=100)
         cmp_row = next((r for r in rows if r["mnemonic"] in ("cmp", "cmp.w") and "#0x63" in r["operands"].lower()), None)

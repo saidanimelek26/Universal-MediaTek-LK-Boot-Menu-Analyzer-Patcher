@@ -308,7 +308,7 @@ def apply_safe_patch(
         },
         {
             "check": "neighboring_instructions_intact",
-            "passed": _check_neighbors_intact(res.before_disassembly, res.after_disassembly, int_va),
+            "passed": _check_neighbors_intact(res.before_disassembly, res.after_disassembly, int_va, len(orig_bytes)),
             "detail": "Verified instructions before and after patch site remained aligned and unmodified",
         },
     ]
@@ -382,10 +382,25 @@ def _check_neighbors_intact(
     before: List[Dict[str, str]],
     after: List[Dict[str, str]],
     site_va: int,
+    site_size: int,
 ) -> bool:
-    b_map = {int(r["address"], 16): r["bytes"] for r in before if int(r["address"], 16) != site_va}
-    a_map = {int(r["address"], 16): r["bytes"] for r in after if int(r["address"], 16) != site_va}
-    return b_map == a_map and len(b_map) > 0
+    site_end = site_va + max(site_size, 1)
+    b_map = {
+        int(r["address"], 16): r["bytes"]
+        for r in before
+        if not (site_va <= int(r["address"], 16) < site_end)
+    }
+    a_map = {
+        int(r["address"], 16): r["bytes"]
+        for r in after
+        if not (site_va <= int(r["address"], 16) < site_end)
+    }
+    common = set(b_map) & set(a_map)
+    return (
+        len(common) > 0
+        and all(b_map[addr] == a_map[addr] for addr in common)
+        and not (set(b_map) - set(a_map))
+    )
 
 
 def export_patch_report_md(result: PatchExecutionResult, output_path: str) -> str:

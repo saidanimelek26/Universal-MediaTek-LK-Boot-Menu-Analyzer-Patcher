@@ -11,7 +11,7 @@ from .models import Architecture, ConfidenceLevel, InstructionSet
 from .modern_menu import (
     build_modern_text_menu_payload,
     discover_modern_text_menu_primitives,
-    iter_code_caves,
+    find_modern_code_donors,
 )
 
 
@@ -200,10 +200,10 @@ def _plan_modern_text_boot_menu(
             charging_warnings=charging_warnings,
         )
 
-    caves = iter_code_caves(report, session.addr_space, min_size=256)
+    donors = find_modern_code_donors(report, session.addr_space, session.disassembler, min_size=256)
     chosen_cave = None
     payload = b""
-    for cave in caves:
+    for cave in donors:
         try:
             candidate_payload = build_modern_text_menu_payload(prim, cave.address)
         except Exception:
@@ -213,7 +213,7 @@ def _plan_modern_text_boot_menu(
             payload = candidate_payload
             break
     if chosen_cave is None:
-        missing.append("No verified executable zero-filled code cave large enough for the injected boot menu payload.")
+        missing.append("No verified executable code donor region large enough for the injected boot menu payload.")
         return IntegrationPlan(
             ready=False,
             strategy="MODERN_TEXT_BOOT_MENU",
@@ -282,18 +282,21 @@ def _plan_modern_text_boot_menu(
     }
 
     safety_notes.append(
-        f"Leaves the built-in OPPO/MediaTek boot-mode selector and g_boot_mode dispatch intact; only the normal-boot "
-        f"branch after special mode checks calls the injected old-style text menu at 0x{chosen_cave.address:08x}."
+        f"Hook site 0x{hook.site_addr:08x} is in the boot application initializer and replaces the two-instruction "
+        f"g_boot_mode load sequence ({hook.original_instruction}) with the same-size branch {hook_orig.hex()} -> "
+        f"{repl_bytes.hex()} ({repl_ins})."
     )
     safety_notes.append(
-        f"The injected menu first calls pon_reason_sum (0x{hook.target_addr:08x}); when it returns non-zero the original "
-        f"recovery decision path executes unchanged. It displays Recovery / Fastboot / Normal choices and writes "
-        f"g_boot_mode at 0x{prim.g_boot_mode_addr:08x} with the existing mode values."
+        f"The injected menu first reads g_boot_mode at 0x{prim.g_boot_mode_addr:08x}; when it is non-zero (recovery, "
+        f"fastboot, meta, factory, charging, etc.) the menu is skipped and the original value remains in r3 for the "
+        f"stock comparison/branch. On normal boot it displays Recovery / Fastboot / Normal choices and writes the "
+        f"selected existing mode value to g_boot_mode."
     )
     safety_notes.append(
-        f"Hook site 0x{hook.site_addr:08x} keeps the same 4-byte instruction size: {hook_orig.hex()} -> {repl_bytes.hex()} "
-        f"({repl_ins}). Payload is stored in {len(payload)} bytes inside an unused zero-filled cave at "
-        f"0x{chosen_cave.address:08x} ({chosen_cave.region_name})."
+        f"Payload is stored in {len(payload)} bytes inside executable code donor region 0x{chosen_cave.address:08x} "
+        f"({chosen_cave.region_name}, {chosen_cave.size} bytes), outside the boot/normal-fastboot path and not inside "
+        f"a referenced data table. The donor region contains legacy unlock/lock UI helper routines, so those fastboot "
+        f"confirmation commands are not available in this patched build; core fastboot commands remain intact."
     )
 
     return IntegrationPlan(

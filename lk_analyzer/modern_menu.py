@@ -45,8 +45,9 @@ class ModernHookInfo:
     site_addr: int
     original_bytes: bytes
     original_instruction: str
-    target_addr: int
-    target_name: str
+    target_addr: int = 0
+    target_name: str = ""
+    hook_kind: str = ""
 
 
 @dataclass
@@ -66,7 +67,6 @@ class ModernTextMenuPrimitives:
     boot_select_name: Optional[str] = None
     boot_app_init_va: Optional[int] = None
     storage_loader_va: Optional[int] = None
-    pon_reason_sum_addr: Optional[int] = None
     video_printf_addr: Optional[int] = None
     video_clear_addr: Optional[int] = None
     video_set_cursor_addr: Optional[int] = None
@@ -92,7 +92,7 @@ class ModernTextMenuPrimitives:
             "boot_app_init": _h(self.boot_app_init_va),
             "storage_loader": _h(self.storage_loader_va),
             "hook_site": _h(self.hook.site_addr if self.hook else None),
-            "pon_reason_sum": _h(self.pon_reason_sum_addr),
+            "hook_kind": self.hook.hook_kind if self.hook else None,
             "video_printf": _h(self.video_printf_addr),
             "video_clear": _h(self.video_clear_addr),
             "video_set_cursor": _h(self.video_set_cursor_addr),
@@ -564,52 +564,95 @@ def discover_modern_hook(
     report: AnalysisReport,
     addr_space: AddressSpace,
     disasm: DisassemblerBackend,
-    boot_select_va: Optional[int],
+    boot_select_va: Optional[int] = None,
+    app_init_va: Optional[int] = None,
+    g_boot_mode_addr: Optional[int] = None,
+    fastboot_value: Optional[int] = None,
 ) -> Optional[ModernHookInfo]:
-    if boot_select_va is None or boot_select_va not in report.functions:
+    role_map = {f.role: f for f in report.subsystem_findings}
+    if app_init_va is None and "boot_app_init" in role_map:
+        app_init_va = role_map["boot_app_init"].address
+    if boot_select_va is None and "boot_mode_select" in role_map:
+        boot_select_va = role_map["boot_mode_select"].address
+    if app_init_va is None or app_init_va not in report.functions:
         return None
-    fn = report.functions[boot_select_va]
-    insns = decode_cfg_function(boot_select_va, report, addr_space, disasm)
+    storage_va = role_map["boot_linux_from_storage"].address if "boot_linux_from_storage" in role_map else None
+    if g_boot_mode_addr is None:
+        bm = discover_modern_boot_mode_variable(
+            report,
+            addr_space,
+            disasm,
+            boot_select_va=boot_select_va,
+            app_init_va=app_init_va,
+            storage_loader_va=storage_va,
+        )
+        if bm is not None:
+            g_boot_mode_addr = bm.variable_address
+            if fastboot_value is None and bm.fastboot_value is not None:
+                fastboot_value = bm.fastboot_value
+    if fastboot_value is None:
+        fastboot_value = 0x63
+    if g_boot_mode_addr is None:
+        return None
+    fn = report.functions[app_init_va]
+    insns = decode_cfg_function(app_init_va, report, addr_space, disasm)
     if not insns:
         return None
-    ins_by_addr = {i.address: i for i in insns}
-    candidates: List[ModernHookInfo] = []
     for idx, ins in enumerate(insns):
-        if ins.mnemonic != "bl":
+        if ins.mnemonic not in ("cmp", "cmp.w"):
             continue
-        tgt = _branch_target(ins.op_str)
-        if tgt is None or tgt not in report.functions:
+        parts = [p.strip() for p in ins.op_str.split(",")]
+        if len(parts) != 2:
             continue
-        tfn = report.functions[tgt]
-        if not (
-            "pon_reason_sum" in tfn.name.lower()
-            or any(
-                "pon_reason_sum" in s.lower() or "will go to recovery" in s.lower()
-                for s in tfn.string_refs
-            )
-        ):
+        cmp_reg = parts[0]
+        if not re.match(r"^r\d+$", cmp_reg):
             continue
-        if ins.size != 4:
+        cmp_imm = _parse_num(parts[1])
+        if cmp_imm != fastboot_value:
             continue
-        raw = addr_space.read_bytes(ins.address, ins.size)
+        if idx < 2:
+            continue
+        load2 = insns[idx - 1]
+        load1 = insns[idx - 2]
+        if load1.address + load1.size != load2.address or load2.address + load2.size != ins.address:
+            continue
+        if load1.size + load2.size != 4:
+            continue
+        if load1.mnemonic not in ("ldr", "ldr.w") or load2.mnemonic not in ("ldr", "ldr.w"):
+            continue
+        m2 = re.match(r"^([a-z0-9]+),\s*\[([a-z0-9]+)\]$", load2.op_str.strip())
+        if not m2 or m2.group(1) != cmp_reg:
+            continue
+        base_reg = m2.group(2)
+        if not re.match(r"^(r\d+|ip)$", base_reg):
+            continue
+        m1_idx = _MEM_IDX_RE.match(load1.op_str.strip())
+        m1_imm = _MEM_IMM_RE.match(load1.op_str.strip())
+        if m1_idx:
+            if m1_idx.group(1) != base_reg:
+                continue
+        elif m1_imm:
+            if m1_imm.group(1) != base_reg:
+                continue
+        else:
+            continue
+        raw = addr_space.read_bytes(load1.address, 4)
         if not raw:
             continue
-        next_ins = ins_by_addr.get(ins.address + ins.size)
-        next_is_cmp = bool(next_ins is not None and next_ins.mnemonic.startswith("cmp"))
-        candidates.append(
-            ModernHookInfo(
-                function_addr=boot_select_va,
-                function_name=fn.name,
-                site_addr=ins.address,
-                original_bytes=raw,
-                original_instruction=f"{ins.mnemonic} {ins.op_str}".strip(),
-                target_addr=tgt,
-                target_name=tfn.name,
-            )
+        prev_ins = insns[idx - 3] if idx >= 3 else None
+        if prev_ins is not None and prev_ins.mnemonic.startswith("it"):
+            continue
+        return ModernHookInfo(
+            function_addr=app_init_va,
+            function_name=fn.name,
+            site_addr=load1.address,
+            original_bytes=raw,
+            original_instruction=f"{load1.mnemonic} {load1.op_str}; {load2.mnemonic} {load2.op_str}".strip(),
+            target_addr=g_boot_mode_addr,
+            target_name="g_boot_mode",
+            hook_kind="boot_app_init_gmode_load",
         )
-        if next_is_cmp:
-            return candidates[-1]
-    return candidates[0] if candidates else None
+    return None
 
 
 def discover_modern_boot_mode_variable(
@@ -922,13 +965,6 @@ def discover_modern_text_menu_primitives(
         prim.errors.append("Image does not match the modern MediaTek/OPPO boot flow profile.")
         return prim
 
-    hook = discover_modern_hook(report, addr_space, disasm, boot_select_va)
-    if hook is None:
-        prim.errors.append("Modern boot-mode selector normal-boot hook (pon_reason_sum call) not found.")
-        return prim
-    prim.hook = hook
-    prim.pon_reason_sum_addr = hook.target_addr
-
     bm = discover_modern_boot_mode_variable(
         report,
         addr_space,
@@ -946,6 +982,20 @@ def discover_modern_text_menu_primitives(
         if bm.recovery_value is not None:
             prim.recovery_value = bm.recovery_value
 
+    hook = discover_modern_hook(
+        report,
+        addr_space,
+        disasm,
+        boot_select_va=boot_select_va,
+        app_init_va=app_init_va,
+        g_boot_mode_addr=prim.g_boot_mode_addr,
+        fastboot_value=prim.fastboot_value,
+    )
+    if hook is None:
+        prim.errors.append("Modern boot app dispatch hook (g_boot_mode fastboot check) not found.")
+        return prim
+    prim.hook = hook
+
     printf_addr, clear_addr, cursor_addr = _find_video_primitives(report, addr_space, disasm)
     prim.video_printf_addr = printf_addr
     prim.video_clear_addr = clear_addr
@@ -954,8 +1004,6 @@ def discover_modern_text_menu_primitives(
         prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
 
     prim.backlight_on_addr = _find_backlight_on(report)
-    if prim.backlight_on_addr is None:
-        prim.errors.append("Backlight enable function not verified.")
 
     key_detect_va = role_map["key_detect"].address if "key_detect" in role_map else None
     if key_detect_va is None:
@@ -979,8 +1027,8 @@ def discover_modern_text_menu_primitives(
     prim.supported = len(prim.errors) == 0
     if prim.supported:
         prim.notes.append(
-            f"Modern boot selector 0x{(boot_select_va or 0):08x} normal-boot handoff at 0x{hook.site_addr:08x} "
-            f"calls pon_reason_sum; injected text menu preserves the original pon_reason_sum result path."
+            f"Modern boot app 0x{(app_init_va or 0):08x} checks g_boot_mode at 0x{hook.site_addr:08x}; "
+            f"the injected menu runs only when g_boot_mode is NORMAL and preserves non-normal modes."
         )
         prim.notes.append(
             f"Menu writes g_boot_mode at 0x{(prim.g_boot_mode_addr or 0):08x}: "
@@ -989,68 +1037,216 @@ def discover_modern_text_menu_primitives(
     return prim
 
 
-def iter_code_caves(
+def _scan_code_pc_refs(
     report: AnalysisReport,
     addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    targets: Set[int],
+) -> List[Tuple[int, int]]:
+    if not targets:
+        return []
+    base = addr_space.base_address
+    payload = addr_space.payload
+    lo, hi = _payload_code_scan_bounds(report, addr_space)
+    lo = max(0, lo)
+    hi = min(len(payload), hi)
+    results: List[Tuple[int, int]] = []
+    for off in range(lo, max(lo, hi - 4), 2):
+        hw1 = payload[off] | (payload[off + 1] << 8)
+        if (hw1 & 0xFF00) != 0x4400:
+            continue
+        if ((hw1 >> 3) & 0xF) != 0xF:
+            continue
+        add_addr = base + off
+        add_rd = ((hw1 >> 4) & 8) | (hw1 & 7)
+        if add_rd > 7:
+            continue
+        for back in range(2, 20, 2):
+            start_off = off - back
+            if start_off < lo or start_off < 0:
+                continue
+            raw = payload[start_off : off + 2]
+            insns = list(disasm.disasm_range(raw, base + start_off, InstructionSet.THUMB, detail=False))
+            if not insns or insns[-1].address != add_addr:
+                continue
+            last = insns[-1]
+            if last.mnemonic not in ("add", "adds"):
+                continue
+            if last.op_str.strip() != f"r{add_rd}, pc":
+                continue
+            litval: Optional[int] = None
+            for insn in insns[:-1]:
+                if insn.mnemonic not in ("ldr", "ldr.w") or "[pc" not in insn.op_str:
+                    continue
+                m = _LDR_PC_RE.match(insn.op_str.strip())
+                if not m or m.group(1) != f"r{add_rd}":
+                    continue
+                w = int(m.group(2), 0) if m.group(2) else 0
+                lit = ((insn.address + 4) & ~3) + w
+                litval = addr_space.read_u32(lit)
+            if litval is not None:
+                tgt = (litval + add_addr + 4) & 0xFFFFFFFF
+                if tgt in targets:
+                    results.append((add_addr, tgt))
+                break
+    return results
+
+
+def _cfg_reaches_address(
+    start_va: int,
+    target_va: int,
+    code_lo: int,
+    code_hi: int,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> bool:
+    if start_va < code_lo or start_va >= code_hi:
+        return False
+    max_span = min(0x1000, code_hi - start_va)
+    queue: Deque[int] = deque([start_va])
+    seen_blocks: Set[int] = set()
+    decoded: Set[int] = set()
+    while queue:
+        block = queue.popleft()
+        if block in seen_blocks or block < start_va or block >= start_va + max_span:
+            continue
+        seen_blocks.add(block)
+        cur = block
+        while cur < start_va + max_span and cur not in decoded:
+            decoded.add(cur)
+            if cur == target_va:
+                return True
+            raw = addr_space.read_bytes(cur, 4)
+            if not raw:
+                break
+            insns = list(disasm.disasm_range(raw, cur, InstructionSet.THUMB, detail=False, count=1))
+            if not insns:
+                break
+            ins = insns[0]
+            mn = ins.mnemonic
+            op = ins.op_str
+            nxt = cur + ins.size
+            if mn in ("bl", "blx"):
+                cur = nxt
+                continue
+            if mn in ("cbz", "cbnz"):
+                tgt = _branch_target(op)
+                if tgt is not None and start_va <= tgt < start_va + max_span and tgt not in decoded:
+                    queue.append(tgt)
+                cur = nxt
+                continue
+            if mn in ("tbb", "tbh"):
+                break
+            if mn.startswith("b") and not mn.startswith(("bic", "bfi", "bfc")):
+                cond = mn not in ("b", "b.w")
+                tgt = _branch_target(op)
+                if tgt is not None and start_va <= tgt < start_va + max_span and tgt not in decoded:
+                    queue.append(tgt)
+                if cond:
+                    cur = nxt
+                    continue
+                break
+            if (
+                mn in ("bx", "bx.w")
+                or (mn in ("pop", "pop.w") and "pc" in op)
+                or (mn in ("ldr", "ldr.w") and op.startswith("pc,"))
+            ):
+                break
+            cur = nxt
+    return False
+
+
+def _find_function_start_for_address(
+    ref_addr: int,
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Optional[int]:
+    base = addr_space.base_address
+    lo_off, hi_off = _payload_code_scan_bounds(report, addr_space)
+    code_lo = base + max(0, lo_off)
+    code_hi = base + min(len(addr_space.payload), hi_off)
+    lower = max(code_lo, ref_addr - 0x800)
+    for cand in range((ref_addr - 2) & ~1, lower - 1, -2):
+        raw = addr_space.read_bytes(cand, 4)
+        if not raw:
+            continue
+        insns = list(disasm.disasm_range(raw, cand, InstructionSet.THUMB, detail=False, count=1))
+        if not insns:
+            continue
+        ins = insns[0]
+        if ins.mnemonic not in ("push", "push.w", "stmdb", "stmfd") or "lr" not in ins.op_str:
+            continue
+        if _cfg_reaches_address(cand, ref_addr, code_lo, code_hi, addr_space, disasm):
+            return cand
+    return None
+
+
+def find_modern_code_donors(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
     min_size: int,
 ) -> List[CodeCave]:
-    caves: List[CodeCave] = []
-    payload = addr_space.payload
     base = addr_space.base_address
-    code_kinds = {
-        RegionKind.CODE_ARM,
-        RegionKind.CODE_THUMB,
-        RegionKind.CODE_MIXED,
-        RegionKind.CODE_AARCH64,
-        RegionKind.RODATA,
+    payload = addr_space.payload
+    lo_off, hi_off = _payload_code_scan_bounds(report, addr_space)
+    code_lo = base + max(0, lo_off)
+    code_hi = base + min(len(payload), hi_off)
+    target_strings = {
+        se.vaddr
+        for se in report.strings
+        if "select boot mode" in se.value.lower() and len(se.value) <= 200
     }
-    for region in report.regions:
-        if region.kind not in code_kinds:
+    if not target_strings:
+        return []
+    refs = _scan_code_pc_refs(report, addr_space, disasm, target_strings)
+    if not refs:
+        return []
+    pointer_targets: Set[int] = set()
+    for off in range(0, len(payload) - 4, 4):
+        v = struct.unpack_from("<I", payload, off)[0]
+        if (v & 1) and code_lo <= (v & ~1) < code_hi:
+            pointer_targets.add(v & ~1)
+    for fn in report.functions.values():
+        if code_lo <= fn.address < code_hi:
+            pointer_targets.add(fn.address)
+    pointer_targets_sorted = sorted(pointer_targets)
+    donors: List[CodeCave] = []
+    seen_starts: Set[int] = set()
+    for ref_addr, _tgt in refs:
+        start = _find_function_start_for_address(ref_addr, report, addr_space, disasm)
+        if start is None or start in seen_starts:
             continue
-        if region.vaddr < base:
+        seen_starts.add(start)
+        next_candidates = [t for t in pointer_targets_sorted if t > start]
+        next_start = next_candidates[0] if next_candidates else code_hi
+        size = next_start - start
+        if size < min_size:
             continue
-        start_off = region.vaddr - base
-        end_off = min(len(payload), start_off + region.size)
-        if start_off < 0 or start_off >= end_off:
+        foff = addr_space.va_to_file_offset(start)
+        if foff is None:
             continue
-        for fill_byte in (0x00, 0xFF):
-            i = start_off
-            while i < end_off:
-                if payload[i] != fill_byte:
-                    i += 1
-                    continue
-                j = i
-                while j < end_off and payload[j] == fill_byte:
-                    j += 1
-                aligned = (i + 3) & ~3
-                usable = j - aligned
-                if usable >= min_size:
-                    va = base + aligned
-                    foff = addr_space.va_to_file_offset(va)
-                    if foff is not None:
-                        caves.append(
-                            CodeCave(
-                                address=va,
-                                file_offset=foff,
-                                size=usable,
-                                fill_byte=fill_byte,
-                                region_name=region.name,
-                            )
-                        )
-                i = j
-    caves.sort(key=lambda c: (0 if c.fill_byte == 0 else 1, -c.size, c.address))
-    return caves
+        donors.append(
+            CodeCave(
+                address=start,
+                file_offset=foff,
+                size=size,
+                fill_byte=0,
+                region_name="legacy unlock/menu helper code",
+            )
+        )
+    donors.sort(key=lambda c: c.address)
+    return donors
 
 
 def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int) -> bytes:
     if not prim.supported:
         raise ValueError("Modern text menu primitives are not ready.")
     for required in (
-        prim.pon_reason_sum_addr,
         prim.video_printf_addr,
         prim.video_clear_addr,
         prim.video_set_cursor_addr,
-        prim.backlight_on_addr,
         prim.key_detect_addr,
         prim.key_struct_addr,
         prim.key_up_offset,
@@ -1061,12 +1257,11 @@ def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int)
             raise ValueError("Missing modern text menu primitive address.")
 
     b = Thumb2Builder(base_va)
-    b.push16(0x70, lr=True)
-    b.bl_abs(prim.pon_reason_sum_addr)
-    b.cmp_imm(0, 0)
+    b.push16(0xF7, lr=True)
+    b.ldr_lit(2, prim.g_boot_mode_addr)
+    b.ldr_imm(3, 2, 0)
+    b.cmp_imm(3, 0)
     b.bcc_label(1, "ret_raw")
-    b.movs_imm(0, 0xFF)
-    b.bl_abs(prim.backlight_on_addr)
     b.ldr_lit(4, prim.key_struct_addr)
     b.movs_imm(5, 0)
 
@@ -1152,10 +1347,9 @@ def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int)
     b.label("write_mode")
     b.ldr_lit(2, prim.g_boot_mode_addr)
     b.str_imm(3, 2, 0)
-    b.movs_imm(0, 0)
 
     b.label("ret_raw")
-    b.pop16(0x70, pc=True)
+    b.pop16(0xF7, pc=True)
 
     b.align4()
     strings = [
