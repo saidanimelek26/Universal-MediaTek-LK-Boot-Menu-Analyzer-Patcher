@@ -252,11 +252,19 @@ class Thumb2Builder:
     def emit_bytes_raw(self, raw: bytes) -> None:
         self.buf += raw
 
+    def emit_literals_here(self) -> None:
+        self.align4()
+        for lbl, val in self.literals:
+            if lbl not in self.labels:
+                self.label(lbl)
+                self.emit_word(val)
+
     def finalize(self) -> bytes:
         self.align4()
         for lbl, val in self.literals:
-            self.label(lbl)
-            self.emit_word(val)
+            if lbl not in self.labels:
+                self.label(lbl)
+                self.emit_word(val)
         for lit_lbl, target_lbl in self.label_literals:
             if target_lbl not in self.labels:
                 raise ValueError(f"Unresolved Thumb-2 label literal target: {target_lbl}")

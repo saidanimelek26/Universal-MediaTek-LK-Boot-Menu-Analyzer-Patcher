@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import re
+import struct
+from collections import Counter
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .models import StringEntry
@@ -9,6 +12,7 @@ from .regions import AddressSpace
 _ASCII_RE = re.compile(rb"[\x20-\x7e\t\r\n]{4,}\x00")
 _UTF16LE_RE = re.compile(rb"(?:[\x20-\x7e\r\n]\x00){5,}\x00\x00")
 _SOC_RE = re.compile(r"\b(mt(?:6[5789]|8[136])[0-9]{2}[a-z]?)\b", re.IGNORECASE)
+_PLATFORM_SOC_RE = re.compile(r"\bplatform/(mt(?:6[5789]|8[136])[0-9]{2}[a-z]?)(?:/|\b)", re.IGNORECASE)
 _SRC_PATH_RE = re.compile(
     r"\b((?:platform|app|dev|arch|kernel|target|lib|drivers|mediatek)/[A-Za-z0-9_./-]+\.[chS])\b"
 )
@@ -147,6 +151,66 @@ class StringIndex:
         return None
 
 
+def _extract_fdt_root_soc_hints(file_path: str) -> List[str]:
+    counts: Counter[str] = Counter()
+    try:
+        raw = Path(file_path).read_bytes()
+    except OSError:
+        return []
+    pos = 0
+    while pos + 0x200 <= len(raw):
+        magic = struct.unpack_from("<I", raw, pos)[0]
+        if magic != 0x58881688:
+            break
+        dsize = struct.unpack_from("<I", raw, pos + 4)[0]
+        data_off = pos + 0x200
+        if data_off + dsize > len(raw):
+            break
+        if dsize >= 40 and raw[data_off : data_off + 4] == b"\xd0\x0d\xfe\xed":
+            try:
+                _total, off_struct, off_strings, _rsv, _ver, _lc, _cpu, _sz_str, sz_st = struct.unpack_from(
+                    ">9I", raw, data_off + 4
+                )
+                p = data_off + off_struct
+                end = min(data_off + dsize, p + sz_st)
+                str_base = data_off + off_strings
+                depth = 0
+                while p + 4 <= end:
+                    tok = struct.unpack_from(">I", raw, p)[0]
+                    p += 4
+                    if tok == 1:
+                        ne = raw.find(b"\x00", p, end)
+                        if ne < 0:
+                            break
+                        p = (ne + 4) & ~3
+                        depth += 1
+                    elif tok == 2:
+                        depth -= 1
+                        if depth <= 0:
+                            break
+                    elif tok == 3:
+                        if p + 8 > end:
+                            break
+                        plen, nameoff = struct.unpack_from(">II", raw, p)
+                        p += 8
+                        pe = raw.find(b"\x00", str_base + nameoff, data_off + dsize)
+                        if pe < 0 or p + plen > data_off + dsize:
+                            break
+                        pname = raw[str_base + nameoff : pe].decode("ascii", errors="ignore").lower()
+                        pval = raw[p : p + plen]
+                        p = (p + plen + 3) & ~3
+                        if depth == 1 and pname in ("model", "compatible"):
+                            text = pval.decode("ascii", errors="ignore")
+                            for sm in _SOC_RE.finditer(text):
+                                counts[sm.group(1).upper()] += 1
+                    elif tok == 9:
+                        break
+            except struct.error:
+                pass
+        pos = data_off + ((dsize + 0x0F) & ~0x0F)
+    return [soc for soc, _cnt in sorted(counts.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))]
+
+
 def extract_strings(
     addr_space: AddressSpace,
     min_ascii_len: int = 4,
@@ -155,7 +219,8 @@ def extract_strings(
     payload = addr_space.payload
     entries: List[StringEntry] = []
     covered_spans: List[Tuple[int, int]] = []
-    soc_set = set()
+    soc_counts: Counter[str] = Counter()
+    platform_soc_counts: Counter[str] = Counter()
     src_set = set()
 
     for m in _ASCII_RE.finditer(payload):
@@ -188,7 +253,9 @@ def extract_strings(
         covered_spans.append((poff, m.end()))
 
         for sm in _SOC_RE.finditer(text):
-            soc_set.add(sm.group(1).upper())
+            soc_counts[sm.group(1).upper()] += 1
+        for psm in _PLATFORM_SOC_RE.finditer(text):
+            platform_soc_counts[psm.group(1).upper()] += 1
         for pm in _SRC_PATH_RE.finditer(text):
             src_set.add(pm.group(1))
 
@@ -218,6 +285,18 @@ def extract_strings(
             )
         )
 
+    dtb_socs = _extract_fdt_root_soc_hints(addr_space.container.file_path)
+    platform_socs = [
+        soc for soc, _cnt in sorted(platform_soc_counts.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
+    ]
+    freq_socs = [
+        soc for soc, _cnt in sorted(soc_counts.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
+    ]
+    ranked_socs: List[str] = []
+    for soc in dtb_socs + platform_socs + freq_socs:
+        if soc not in ranked_socs:
+            ranked_socs.append(soc)
+
     entries.sort(key=lambda e: e.vaddr)
     index = StringIndex(entries)
-    return entries, index, sorted(soc_set), sorted(src_set)
+    return entries, index, ranked_socs, sorted(src_set)

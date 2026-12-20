@@ -72,6 +72,7 @@ class ModernTextMenuPrimitives:
     video_clear_addr: Optional[int] = None
     video_set_cursor_addr: Optional[int] = None
     backlight_on_addr: Optional[int] = None
+    display_set_backlight_addr: Optional[int] = None
     wdt_restart_addr: Optional[int] = None
     wdt_disable_addr: Optional[int] = None
     wdt_mode_reg: Optional[int] = None
@@ -130,6 +131,7 @@ class ModernTextMenuPrimitives:
             "bgx": _h(self.bgx_var),
             "eorx": _h(self.eorx_var),
             "backlight_on": _h(self.backlight_on_addr),
+            "display_set_backlight": _h(self.display_set_backlight_addr),
             "wdt_restart": _h(self.wdt_restart_addr),
             "wdt_disable": _h(self.wdt_disable_addr),
             "wdt_mode_reg": _h(self.wdt_mode_reg),
@@ -1079,6 +1081,35 @@ def _find_backlight_on(report: AnalysisReport) -> Optional[int]:
     return best or role_ui
 
 
+def _find_display_set_backlight(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Optional[int]:
+    target_strings: Set[int] = set()
+    for se in report.strings:
+        low = se.value.lower()
+        if "primary_display_setbacklight" not in low:
+            continue
+        for fva in se.xref_functions:
+            fn = report.functions.get(fva)
+            if fn is not None and fn.isa == InstructionSet.THUMB and fn.size >= 16:
+                return fva
+        target_strings.add(se.vaddr)
+    for va, fn in report.functions.items():
+        if fn.isa != InstructionSet.THUMB or fn.size < 16:
+            continue
+        if any("primary_display_setbacklight" in s.lower() for s in fn.string_refs):
+            return va
+    if target_strings:
+        refs = _scan_code_pc_refs(report, addr_space, disasm, target_strings)
+        for ref_addr, _tgt in refs:
+            start = _find_function_start_for_address(ref_addr, report, addr_space, disasm)
+            if start is not None:
+                return start
+    return None
+
+
 def _payload_code_scan_bounds(report: AnalysisReport, addr_space: AddressSpace) -> Tuple[int, int]:
     base = addr_space.base_address
     payload_len = len(addr_space.payload)
@@ -1469,6 +1500,124 @@ def _discover_cfb_console_32bit_globals(
                         ):
                             pass
 
+    if (
+        clear_va is not None
+        and pgd_ptr_var is not None
+        and (fgx_var is None or bgx_var is None or eorx_var is None or pixel_format == "UNKNOWN")
+    ):
+        def _gdf_from_hw_init(hw_va: int) -> Tuple[str, int]:
+            tfn = report.functions.get(hw_va)
+            span = tfn.size if (tfn is not None and 0 < tfn.size <= 256) else 192
+            tins = _linear_thumb_insns(addr_space, disasm, hw_va, span)
+            t_ops = " ".join(i.op_str for i in tins)
+            if "#0x28]" in t_ops and "#0x2c]" in t_ops and "#0x38]" in t_ops and "#0x3c]" in t_ops:
+                reg_imm: Dict[str, int] = {}
+                gdf_idx: Optional[int] = None
+                for ti in tins:
+                    if ti.mnemonic in ("movs", "mov") and "#" in ti.op_str:
+                        parts = [p.strip() for p in ti.op_str.split(",")]
+                        if len(parts) == 2 and parts[1].startswith("#"):
+                            pv = _parse_num(parts[1])
+                            if pv is not None:
+                                reg_imm[parts[0]] = pv
+                    elif ti.mnemonic == "str" and "#0x28]" in ti.op_str:
+                        sr = ti.op_str.split(",")[0].strip()
+                        gdf_idx = reg_imm.get(sr)
+                if gdf_idx == 3:
+                    return "ARGB8888", 4
+                if gdf_idx == 2:
+                    return "RGB565", 2
+                if gdf_idx == 4:
+                    return "XRGB8888", 4
+            return "UNKNOWN", 0
+
+        if pixel_format == "UNKNOWN":
+            scan_start = max(addr_space.base_address, clear_va)
+            scan_end = min(addr_space.base_address + len(addr_space.payload), clear_va + 0x500)
+            for cand in range(scan_start, scan_end, 2):
+                raw = addr_space.read_bytes(cand, 4)
+                if not raw:
+                    break
+                head = _linear_thumb_insns(addr_space, disasm, cand, 24)
+                if len(head) < 4:
+                    continue
+                if head[0].mnemonic not in ("push", "push.w") or "lr" not in head[0].op_str:
+                    continue
+                if head[1].mnemonic != "bl":
+                    continue
+                hw_tgt = _branch_target(head[1].op_str)
+                if hw_tgt is None:
+                    continue
+                pic_head = dict(_resolve_pc_relative_globals(addr_space, head))
+                if pgd_ptr_var not in pic_head.values():
+                    continue
+                fmt, cand_bpp = _gdf_from_hw_init(hw_tgt)
+                if fmt != "UNKNOWN":
+                    pixel_format = fmt
+                    bpp = cand_bpp
+                    break
+
+        if fgx_var is None or bgx_var is None or eorx_var is None:
+            setter_lo = max(addr_space.base_address, clear_va - 0x800)
+            setter_hi = min(addr_space.base_address + len(addr_space.payload), clear_va + 0x200)
+            color_tuples: List[Tuple[int, int, int, int]] = []
+            for fva, fn in sorted(report.functions.items()):
+                if fn.isa != InstructionSet.THUMB or not (setter_lo <= fva <= setter_hi):
+                    continue
+                if fn.size < 24 or fn.size > 0x400:
+                    continue
+                setter_insns = _linear_thumb_insns(addr_space, disasm, fva, fn.size)
+                setter_pic = dict(_resolve_pc_relative_globals(addr_space, setter_insns))
+                for idx in range(len(setter_insns) - 6):
+                    win = setter_insns[idx : idx + 7]
+                    if (
+                        win[5].mnemonic in ("eors", "eor")
+                        and win[6].mnemonic in ("str", "str.w")
+                        and win[0].mnemonic in ("ldr", "ldr.w")
+                        and win[1].mnemonic in ("ldr", "ldr.w")
+                        and win[2].mnemonic == "add"
+                        and win[2].op_str.strip().endswith(", pc")
+                        and win[4].mnemonic == "add"
+                        and win[4].op_str.strip().endswith(", pc")
+                    ):
+                        other_va = setter_pic.get(win[2].address)
+                        eor_va = setter_pic.get(win[4].address)
+                        if other_va is None or eor_va is None:
+                            continue
+                        if not (check_bss_range(report, other_va) and check_bss_range(report, eor_va)):
+                            continue
+                        own_va: Optional[int] = None
+                        for back in range(idx - 1, max(-1, idx - 6), -1):
+                            bi = setter_insns[back]
+                            if bi.mnemonic in ("str", "str.w"):
+                                for pback in range(back - 1, max(-1, back - 8), -1):
+                                    pbi = setter_insns[pback]
+                                    if pbi.address in setter_pic and check_bss_range(report, setter_pic[pbi.address]):
+                                        cand_own = setter_pic[pbi.address]
+                                        if cand_own != other_va and cand_own != eor_va:
+                                            own_va = cand_own
+                                            break
+                                if own_va is not None:
+                                    break
+                        if own_va is not None:
+                            color_tuples.append((win[0].address, own_va, other_va, eor_va))
+                            break
+            for i in range(len(color_tuples)):
+                a_addr, a_own, a_other, a_eor = color_tuples[i]
+                for j in range(i + 1, len(color_tuples)):
+                    b_addr, b_own, b_other, b_eor = color_tuples[j]
+                    if a_other == b_own and b_other == a_own and a_eor == b_eor:
+                        if a_addr < b_addr:
+                            fgx_var = fgx_var or a_own
+                            bgx_var = bgx_var or b_own
+                        else:
+                            fgx_var = fgx_var or b_own
+                            bgx_var = bgx_var or a_own
+                        eorx_var = eorx_var or a_eor
+                        break
+                if fgx_var is not None and bgx_var is not None and eorx_var is not None:
+                    break
+
     return pgd_ptr_var, fgx_var, bgx_var, eorx_var, mt_disp_update_addr, pixel_format, bpp
 
 
@@ -1530,6 +1679,7 @@ def discover_modern_text_menu_primitives(
         prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
 
     prim.backlight_on_addr = _find_backlight_on(report)
+    prim.display_set_backlight_addr = _find_display_set_backlight(report, addr_space, disasm)
 
     signature_key_va: Optional[int] = None
     for va, fn in report.functions.items():
@@ -1597,9 +1747,14 @@ def discover_modern_text_menu_primitives(
             f"Recovery={prim.recovery_value}, Fastboot=0x{prim.fastboot_value:x}, Normal={prim.normal_value}."
         )
         prim.notes.append(
-            f"Menu controls use BOTH volume keys: offset 0x{prim.key_down_offset:x} (VOL+ / recovery key) moves to "
-            f"the next option, offset 0x{prim.key_up_offset:x} (VOL- / factory key) confirms selection."
+            f"Menu controls: offset 0x{prim.key_down_offset:x} (VOL-) moves next, "
+            f"offset 0x{prim.key_power_offset:x} (POWER) confirms selection, "
+            f"offset 0x{prim.key_up_offset:x} (VOL+, when non-zero) moves previous."
         )
+        if prim.display_set_backlight_addr is not None:
+            prim.notes.append(
+                f"Display backlight boost enabled via 0x{prim.display_set_backlight_addr:08x}(0x0fff)."
+            )
         if prim.wdt_disable_addr is not None:
             prim.notes.append(
                 f"Watchdog protection: disables AP WDT via 0x{prim.wdt_disable_addr:08x} during menu wait, "
@@ -1935,7 +2090,9 @@ def _build_vivid_argb8888_payload(
     b.ldr_imm(3, 2, 0)
     b.cmp_imm(3, 0)
     b.bcc_label(0, "go_menu")
-    b.pop_w(0x8FF8)
+    b.mov_reg(3, 2)
+    b.add_sp_imm(4)
+    b.pop_w(0x8FF0)
 
     b.label("go_menu")
     if prim.wdt_mode_reg is not None:
@@ -2027,6 +2184,11 @@ def _build_vivid_argb8888_payload(
     if prim.backlight_on_addr is not None:
         b.movs_imm(0, 0xFF)
         b.bl_abs(prim.backlight_on_addr)
+    if prim.display_set_backlight_addr is not None:
+        b.movw(0, 0x0FFF)
+        b.bl_abs(prim.display_set_backlight_addr)
+
+    pwr_off = prim.key_power_offset if prim.key_power_offset is not None else prim.key_up_offset
 
     b.label("wait_init_rel")
     b.bl_abs(prim.wdt_restart_addr)
@@ -2034,7 +2196,13 @@ def _build_vivid_argb8888_payload(
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "init_delay")
+    b.ldrh_imm(0, 4, pwr_off)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "init_delay")
     b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.cmp_imm(0, 0)
+    b.bcc_label(0, "poll_loop")
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(0, "poll_loop")
@@ -2049,10 +2217,17 @@ def _build_vivid_argb8888_payload(
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "nav_rel")
-    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "ok_rel")
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.cmp_imm(0, 0)
+    b.bcc_label(0, "poll_delay")
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "up_rel")
+    b.label("poll_delay")
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
     b.b_label("poll_loop")
@@ -2073,11 +2248,27 @@ def _build_vivid_argb8888_payload(
     b.bl_label("draw_cards")
     b.b_label("poll_loop")
 
-    b.label("ok_rel")
+    b.label("up_rel")
     b.bl_abs(prim.wdt_restart_addr)
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
     b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "up_rel")
+    b.cmp_imm(5, 0)
+    b.bcc_label(1, "up_dec")
+    b.movs_imm(5, 2)
+    b.b_label("sel_ok")
+    b.label("up_dec")
+    b.subs_imm(5, 1)
+    b.b_label("sel_ok")
+
+    b.label("ok_rel")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "ok_rel")
@@ -2123,8 +2314,10 @@ def _build_vivid_argb8888_payload(
         b.ldr_lit(2, prim.wdt_mode_reg)
         b.str_imm(3, 2, 0)
 
+    b.ldr_lit(3, prim.g_boot_mode_addr)
     b.movs_imm(0, 0)
-    b.pop_w(0x8FF8)
+    b.add_sp_imm(4)
+    b.pop_w(0x8FF0)
 
     b.label("draw_cards")
     b.push16(0x10, lr=True)
@@ -2260,6 +2453,7 @@ def _build_vivid_argb8888_payload(
     b.pop16(0x70, pc=False)
     b.emit16(0x4770)
 
+    b.emit_literals_here()
     b.align4()
     b.label("tbl_sel_bg")
     b.emit_word(c_rec_bg)
@@ -2274,7 +2468,7 @@ def _build_vivid_argb8888_payload(
     b.emit_bytes_raw(b"  BOOT MENU | SELECT MODE   \x00")
     b.align4()
     b.label("str_ftr")
-    b.emit_bytes_raw(b" VOL+: Next | VOL-: Select  \x00")
+    b.emit_bytes_raw(b" VOL-: Next | PWR: Select   \x00")
     b.align4()
     b.label("str_cards")
     for s in (
@@ -2337,7 +2531,9 @@ def build_modern_text_menu_payload(
     b.ldr_imm(3, 2, 0)
     b.cmp_imm(3, 0)
     b.bcc_label(0, "menu_start")
-    b.pop_w(0x8FF8)
+    b.mov_reg(3, 2)
+    b.add_sp_imm(4)
+    b.pop_w(0x8FF0)
 
     b.label("menu_start")
     if prim.wdt_mode_reg is not None:
@@ -2395,16 +2591,20 @@ def build_modern_text_menu_payload(
     b.bl_abs(prim.video_printf_addr)
 
     b.label("wait_rel_or_poll")
-    if prim.backlight_on_addr is not None and False:
+    if prim.backlight_on_addr is not None:
         b.movs_imm(0, 0xFF)
         b.bl_abs(prim.backlight_on_addr)
+    if prim.display_set_backlight_addr is not None:
+        b.movw(0, 0x0FFF)
+        b.bl_abs(prim.display_set_backlight_addr)
+    pwr_off = prim.key_power_offset if prim.key_power_offset is not None else prim.key_up_offset
     b.label("wait_init_rel")
     b.bl_abs(prim.wdt_restart_addr)
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "init_wait")
-    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(0, "poll")
@@ -2419,7 +2619,7 @@ def build_modern_text_menu_payload(
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "nav_rel")
-    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "ok_rel")
@@ -2445,7 +2645,7 @@ def build_modern_text_menu_payload(
     b.bl_abs(prim.wdt_restart_addr)
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
-    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     b.bcc_label(1, "ok_rel")
@@ -2483,24 +2683,25 @@ def build_modern_text_menu_payload(
         b.emit32(0xEA43, 0x0302)
         b.ldr_lit(2, prim.wdt_mode_reg)
         b.str_imm(3, 2, 0)
+    b.ldr_lit(3, prim.g_boot_mode_addr)
     b.movs_imm(0, 0)
-    b.pop_w(0x8FF8)
+    b.add_sp_imm(4)
+    b.pop_w(0x8FF0)
 
     b.align4()
     strings = [
-        ("str_hdr", b"Select Boot Mode:\n[VOL+: Next  |  VOL-: OK]\n\n"),
-        ("str_rec_sel", b" >> [Recovery Mode] <<\n"),
-        ("str_rec_un", b"    [Recovery Mode]\n"),
-        ("str_fb_sel", b" >> [Fastboot Mode] <<\n"),
-        ("str_fb_un", b"    [Fastboot Mode]\n"),
-        ("str_norm_sel", b" >> [Normal Boot]   <<\n"),
-        ("str_norm_un", b"    [Normal Boot]\n"),
-        ("str_start_rec", b"\n  Starting Recovery...\n"),
-        ("str_start_fb", b"\n  Starting Fastboot...\n"),
-        ("str_start_norm", b"\n  Starting System...\n"),
+        ("str_hdr", b"Boot Menu\n[VOL-: Next | PWR: OK]\n\n"),
+        ("str_rec_sel", b"> Recovery\n"),
+        ("str_rec_un", b"  Recovery\n"),
+        ("str_fb_sel", b"> Fastboot\n"),
+        ("str_fb_un", b"  Fastboot\n"),
+        ("str_norm_sel", b"> System\n"),
+        ("str_norm_un", b"  System\n"),
+        ("str_start_rec", b"\nRecovery...\n"),
+        ("str_start_fb", b"\nFastboot...\n"),
+        ("str_start_norm", b"\nSystem...\n"),
     ]
     for label, data in strings:
-        b.align4()
         b.label(label)
         b.emit_bytes_raw(data + b"\x00")
 

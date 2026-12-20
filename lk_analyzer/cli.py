@@ -179,7 +179,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     a = r.arch
     b = r.base_info
     recon = r.boot_flow_reconstruction
-    soc = ", ".join(r.soc_hints) if r.soc_hints else "UNKNOWN"
+    if r.soc_hints:
+        extra = f" (+{len(r.soc_hints) - 1} hints)" if len(r.soc_hints) > 1 else ""
+        soc = f"{r.soc_hints[0]}{extra}"
+    else:
+        soc = "UNKNOWN"
     print(
         f"                  format={c.image_format.value} | arch={a.architecture.value}/{a.instruction_set.value} "
         f"| soc={soc} | base={_fmt_addr(b.base_address)} [{b.base_confidence.value}]"
