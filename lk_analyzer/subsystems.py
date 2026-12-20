@@ -212,6 +212,9 @@ _ROLE_RULES: List[_RoleRule] = [
         exact_names=("mtk_detect_key", "pmic_detect_powerkey", "mtk_detect_pmic_just_rst"),
         strong_patterns=(
             re.compile(r"\[pmic_detect_powerkey\]", re.IGNORECASE),
+            re.compile(r"key %d is pressed", re.IGNORECASE),
+            re.compile(r"power key is pressed", re.IGNORECASE),
+            re.compile(r"pmic_detect_homekey", re.IGNORECASE),
             re.compile(r"Detect key|mtk_detect_key", re.IGNORECASE),
         ),
         weak_patterns=(re.compile(r"special keys|powerkey", re.IGNORECASE),),

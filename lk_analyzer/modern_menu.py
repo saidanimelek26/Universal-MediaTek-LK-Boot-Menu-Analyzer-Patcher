@@ -78,6 +78,7 @@ class ModernTextMenuPrimitives:
     key_up_offset: Optional[int] = None
     key_down_offset: Optional[int] = None
     key_power_offset: Optional[int] = None
+    delay_ms_addr: Optional[int] = None
     g_boot_mode_addr: Optional[int] = None
     fastboot_value: int = 0x63
     recovery_value: int = 2
@@ -106,6 +107,7 @@ class ModernTextMenuPrimitives:
             "key_up_offset": self.key_up_offset,
             "key_down_offset": self.key_down_offset,
             "key_power_offset": self.key_power_offset,
+            "delay_ms": _h(self.delay_ms_addr),
             "g_boot_mode": _h(self.g_boot_mode_addr),
             "mode_values": {
                 "normal": self.normal_value,
@@ -789,7 +791,181 @@ def _role_address(report: AnalysisReport, role: str) -> Optional[int]:
     return None
 
 
-def _find_video_primitives(
+def _linear_thumb_insns(
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    va: int,
+    size: int,
+) -> List[Any]:
+    raw = addr_space.read_bytes(va, size)
+    if not raw:
+        return []
+    try:
+        return list(disasm.disasm_range(raw, va, InstructionSet.THUMB, detail=False))
+    except Exception:
+        return []
+
+
+def _resolve_pc_relative_globals(addr_space: AddressSpace, insns: List[Any]) -> List[Tuple[int, int]]:
+    lits: Dict[str, Tuple[int, Optional[int]]] = {}
+    results: List[Tuple[int, int]] = []
+    for ins in insns:
+        s = ins.op_str.strip()
+        m = _LDR_PC_RE.match(s)
+        if ins.mnemonic in ("ldr", "ldr.w") and m:
+            w = int(m.group(2), 0) if m.group(2) else 0
+            lit = ((ins.address + 4) & ~3) + w
+            v = addr_space.read_u32(lit)
+            lits[m.group(1)] = (ins.address, v)
+        m2 = re.match(r"^(r\d+), pc$", s)
+        if m2 and m2.group(1) in lits:
+            pa, val = lits[m2.group(1)]
+            if 0 <= ins.address - pa <= 16 and val is not None:
+                results.append((ins.address, (ins.address + 4 + val) & 0xFFFFFFFF))
+    return results
+
+
+def _writable_global_ranges(report: AnalysisReport) -> List[Tuple[int, int]]:
+    return [
+        (rg.vaddr, rg.vaddr + rg.size)
+        for rg in report.regions
+        if rg.kind in (RegionKind.DATA, RegionKind.BSS)
+    ]
+
+
+def _discover_video_text_primitives_fallback(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    writable = _writable_global_ranges(report)
+
+    def in_writable(addr: int) -> bool:
+        return any(lo <= addr < hi for lo, hi in writable)
+
+    wrappers: List[Tuple[int, int]] = []
+    for va, fn in report.functions.items():
+        if fn.isa != InstructionSet.THUMB or not (24 <= fn.size <= 100):
+            continue
+        insns = _linear_thumb_insns(addr_space, disasm, va, fn.size)
+        if not insns:
+            continue
+        if not any(i.mnemonic == "push" and "r0, r1, r2, r3" in i.op_str for i in insns):
+            continue
+        if not any(i.mnemonic == "bx" and i.op_str.strip() == "lr" for i in insns):
+            continue
+        big_buf = False
+        for ins in insns:
+            if ins.mnemonic == "sub" and ins.op_str.startswith("sp, #"):
+                try:
+                    if int(ins.op_str.split("#", 1)[1], 0) >= 0x100:
+                        big_buf = True
+                except ValueError:
+                    pass
+        if not big_buf:
+            continue
+        if not any(
+            i.mnemonic == "add" and i.op_str.strip().startswith("sp, #0x10")
+            for i in insns
+        ):
+            continue
+        calls = [i for i in insns if i.mnemonic == "bl"]
+        if len(calls) != 2:
+            continue
+        draw_va = _branch_target(calls[1].op_str)
+        if draw_va is None or draw_va not in report.functions:
+            continue
+        wrappers.append((va, draw_va))
+    if not wrappers:
+        return None, None, None
+
+    def wrapper_score(item: Tuple[int, int]) -> int:
+        va, draw_va = item
+        score = 0
+        draw_fn = report.functions.get(draw_va)
+        if draw_fn:
+            low = " ".join(draw_fn.string_refs).lower()
+            if any(k in low for k in ("font", "scale", "draw", "coordinate")):
+                score += 3
+        if report.functions[va].callers:
+            score += 1
+        return score
+
+    wrappers.sort(key=wrapper_score, reverse=True)
+    printf_va, draw_va = wrappers[0]
+    draw_fn = report.functions.get(draw_va)
+    draw_insns = _linear_thumb_insns(addr_space, disasm, draw_va, draw_fn.size) if draw_fn else []
+    draw_callees: List[int] = []
+    for ins in draw_insns:
+        if ins.mnemonic in ("bl", "blx"):
+            tgt = _branch_target(ins.op_str)
+            if tgt in report.functions and tgt not in draw_callees:
+                draw_callees.append(tgt)
+
+    cursor_globals: Optional[Set[int]] = None
+    for gva in draw_callees:
+        gfn = report.functions[gva]
+        if gfn.isa != InstructionSet.THUMB or gfn.size > 80:
+            continue
+        gins = _linear_thumb_insns(addr_space, disasm, gva, gfn.size)
+        data_globals = {
+            addr for _ins_addr, addr in _resolve_pc_relative_globals(addr_space, gins) if in_writable(addr)
+        }
+        if len(data_globals) >= 2:
+            cursor_globals = data_globals
+            break
+
+    cursor_va: Optional[int] = None
+    if cursor_globals:
+        excluded = {printf_va, draw_va, *draw_callees}
+        candidates: List[Tuple[int, int]] = []
+        for va, fn in report.functions.items():
+            if va in excluded or fn.isa != InstructionSet.THUMB or not (8 <= fn.size <= 100):
+                continue
+            insns = _linear_thumb_insns(addr_space, disasm, va, fn.size)
+            if not insns:
+                continue
+            globs = {addr for _ins_addr, addr in _resolve_pc_relative_globals(addr_space, insns)}
+            if cursor_globals.issubset(globs) and any(i.mnemonic.startswith("str") for i in insns):
+                candidates.append((fn.size, va))
+        if candidates:
+            candidates.sort()
+            cursor_va = candidates[0][1]
+
+    clear_va: Optional[int] = None
+    co_called: Set[int] = set()
+    for fn in report.functions.values():
+        if printf_va in fn.callees:
+            co_called.update(fn.callees)
+    clear_candidates: List[Tuple[int, int, int]] = []
+    for va in co_called:
+        fn = report.functions.get(va)
+        if not fn or fn.isa != InstructionSet.THUMB or not (16 <= fn.size <= 80):
+            continue
+        if va in (printf_va, cursor_va, draw_va):
+            continue
+        insns = _linear_thumb_insns(addr_space, disasm, va, fn.size)
+        if not insns:
+            continue
+        has_blx = any(i.mnemonic == "blx" for i in insns)
+        last = insns[-1]
+        has_tail = last.mnemonic in ("b.w", "b") and last.op_str.strip().startswith("#")
+        if not (has_blx and has_tail):
+            continue
+        branchy = any(
+            i.mnemonic in ("cbz", "cbnz")
+            or (i.mnemonic.startswith("b") and i.mnemonic not in ("bl", "blx", "b", "b.w"))
+            for i in insns
+        )
+        clear_candidates.append((1 if branchy else 0, fn.size, va))
+    if clear_candidates:
+        clear_candidates.sort()
+        clear_va = clear_candidates[0][2]
+
+    return printf_va, clear_va, cursor_va
+
+
+def _find_video_primitives_legacy(
     report: AnalysisReport,
     addr_space: AddressSpace,
     disasm: DisassemblerBackend,
@@ -837,6 +1013,18 @@ def _find_video_primitives(
     set_cursor_addr = before[-1][1]
     clear_addr = before[-3][1]
     return printf_addr, clear_addr, set_cursor_addr
+
+
+def _find_video_primitives(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    legacy = _find_video_primitives_legacy(report, addr_space, disasm)
+    if all(x is not None for x in legacy):
+        return legacy
+    fallback = _discover_video_text_primitives_fallback(report, addr_space, disasm)
+    return tuple(a if a is not None else b for a, b in zip(legacy, fallback))  # type: ignore[return-value]
 
 
 def _find_backlight_on(report: AnalysisReport) -> Optional[int]:
@@ -973,6 +1161,73 @@ def _find_key_power_offset(
     return reads[0][1]
 
 
+def _find_delay_ms_function(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    boot_select_va: Optional[int],
+    key_detect_va: Optional[int],
+) -> Optional[int]:
+    if boot_select_va is None or boot_select_va not in report.functions:
+        return None
+    insns = decode_cfg_function(boot_select_va, report, addr_space, disasm)
+    key_calls = [
+        ins.address
+        for ins in insns
+        if ins.mnemonic in ("bl", "blx")
+        and key_detect_va is not None
+        and _branch_target(ins.op_str) == key_detect_va
+    ]
+    after_key = min(key_calls) if key_calls else None
+    for idx in range(len(insns) - 1):
+        cur = insns[idx]
+        nxt = insns[idx + 1]
+        if after_key is not None and cur.address <= after_key:
+            continue
+        if cur.mnemonic not in ("movs", "mov", "mov.w", "movw"):
+            continue
+        m = re.match(r"^r0,\s*#(0x[0-9a-fA-F]+|\d+)$", cur.op_str.strip())
+        if not m:
+            continue
+        val = int(m.group(1), 0)
+        if val not in (10, 20, 100, 1000, 3000):
+            continue
+        if nxt.address != cur.address + cur.size:
+            continue
+        if nxt.mnemonic not in ("bl", "blx"):
+            continue
+        tgt = _branch_target(nxt.op_str)
+        if tgt is not None and tgt in report.functions and tgt != boot_select_va:
+            return tgt
+    for wanted_ms in (3000, 2000, 1000, 500, 100):
+        counts: Dict[int, int] = {}
+        for va, fn in report.functions.items():
+            if fn.isa != InstructionSet.THUMB or fn.size < 8:
+                continue
+            insns = _linear_thumb_insns(addr_space, disasm, va, fn.size)
+            for cur, nxt in zip(insns, insns[1:]):
+                if cur.mnemonic not in ("movs", "mov", "mov.w", "movw"):
+                    continue
+                if nxt.mnemonic not in ("bl", "blx"):
+                    continue
+                if nxt.address != cur.address + cur.size:
+                    continue
+                m = re.match(r"^r0,\s*#(0x[0-9a-fA-F]+|\d+)$", cur.op_str.strip())
+                if not m:
+                    continue
+                if int(m.group(1), 0) != wanted_ms:
+                    continue
+                tgt = _branch_target(nxt.op_str)
+                if tgt is None or tgt not in report.functions or tgt == va:
+                    continue
+                if report.functions[tgt].size > 64:
+                    continue
+                counts[tgt] = counts.get(tgt, 0) + 1
+        if counts:
+            return max(counts, key=lambda t: counts[t])
+    return None
+
+
 def _find_wdt_restart_function(
     report: AnalysisReport,
     addr_space: AddressSpace,
@@ -1059,19 +1314,39 @@ def discover_modern_text_menu_primitives(
         prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
 
     prim.backlight_on_addr = _find_backlight_on(report)
-    prim.wdt_restart_addr = _find_wdt_restart_function(report, addr_space, disasm)
-    if prim.wdt_restart_addr is None:
-        prim.errors.append("Watchdog restart/pet routine not verified.")
 
-    key_detect_va = role_map["key_detect"].address if "key_detect" in role_map else None
-    if key_detect_va is None:
-        for va, fn in report.functions.items():
-            if any("mtk detect key" in s.lower() or "key %d is pressed" in s.lower() for s in fn.string_refs):
-                key_detect_va = va
-                break
+    signature_key_va: Optional[int] = None
+    for va, fn in report.functions.items():
+        if fn.isa != InstructionSet.THUMB:
+            continue
+        lows = [s.lower() for s in fn.string_refs]
+        if any("key %d is pressed" in s for s in lows):
+            signature_key_va = va
+            break
+    if signature_key_va is not None:
+        key_detect_va = signature_key_va
+    else:
+        key_detect_va = role_map["key_detect"].address if "key_detect" in role_map else None
+        if key_detect_va is None:
+            for va, fn in report.functions.items():
+                if any("mtk detect key" in s.lower() or "key %d is pressed" in s.lower() for s in fn.string_refs):
+                    key_detect_va = va
+                    break
     prim.key_detect_addr = key_detect_va
     if key_detect_va is None:
         prim.errors.append("Hardware key detection routine not verified.")
+
+    prim.wdt_restart_addr = _find_wdt_restart_function(report, addr_space, disasm)
+    if prim.wdt_restart_addr is None:
+        prim.errors.append("Watchdog restart/pet routine not verified.")
+    prim.delay_ms_addr = _find_delay_ms_function(
+        report, addr_space, disasm, boot_select_va, key_detect_va
+    )
+    if prim.delay_ms_addr is None:
+        prim.errors.append("Millisecond delay routine used by the key debounce loop not verified.")
+
+    if key_detect_va is None:
+        pass
     else:
         key_struct, key_up, key_down = _find_key_struct_and_offsets(
             report, addr_space, disasm, boot_select_va, key_detect_va
@@ -1096,9 +1371,9 @@ def discover_modern_text_menu_primitives(
             f"Recovery={prim.recovery_value}, Fastboot=0x{prim.fastboot_value:x}, Normal={prim.normal_value}."
         )
         prim.notes.append(
-            f"Menu controls use edge-triggered key polling: select key offset 0x{prim.key_up_offset:x} "
-            f"(plus power-key fallback offset 0x{prim.key_power_offset:x}), confirm key offset "
-            f"0x{prim.key_down_offset:x} (recovery/Volume Down key)."
+            f"Menu controls use single-key edge-triggered polling on offset 0x{prim.key_down_offset:x} "
+            f"(recovery/Volume Down matrix key): short press moves the selection, hold confirms via "
+            f"delay routine 0x{(prim.delay_ms_addr or 0):08x}."
         )
     return prim
 
@@ -1259,50 +1534,129 @@ def find_modern_code_donors(
     lo_off, hi_off = _payload_code_scan_bounds(report, addr_space)
     code_lo = base + max(0, lo_off)
     code_hi = base + min(len(payload), hi_off)
+    donors: List[CodeCave] = []
     target_strings = {
         se.vaddr
         for se in report.strings
         if "select boot mode" in se.value.lower() and len(se.value) <= 200
     }
-    if not target_strings:
-        return []
-    refs = _scan_code_pc_refs(report, addr_space, disasm, target_strings)
-    if not refs:
-        return []
-    pointer_targets: Set[int] = set()
+    if target_strings:
+        refs = _scan_code_pc_refs(report, addr_space, disasm, target_strings)
+        pointer_targets: Set[int] = set()
+        for off in range(0, len(payload) - 4, 4):
+            v = struct.unpack_from("<I", payload, off)[0]
+            if (v & 1) and code_lo <= (v & ~1) < code_hi:
+                pointer_targets.add(v & ~1)
+        for fn in report.functions.values():
+            if code_lo <= fn.address < code_hi:
+                pointer_targets.add(fn.address)
+        pointer_targets_sorted = sorted(pointer_targets)
+        seen_starts: Set[int] = set()
+        for ref_addr, _tgt in refs:
+            start = _find_function_start_for_address(ref_addr, report, addr_space, disasm)
+            if start is None or start in seen_starts:
+                continue
+            seen_starts.add(start)
+            next_candidates = [t for t in pointer_targets_sorted if t > start]
+            next_start = next_candidates[0] if next_candidates else code_hi
+            size = next_start - start
+            if size < min_size:
+                continue
+            foff = addr_space.va_to_file_offset(start)
+            if foff is None:
+                continue
+            donors.append(
+                CodeCave(
+                    address=start,
+                    file_offset=foff,
+                    size=size,
+                    fill_byte=0,
+                    region_name="legacy unlock/menu helper code",
+                )
+            )
+    if donors:
+        donors.sort(key=lambda c: c.address)
+        return donors
+
+    scan_lo = max(0, lo_off)
+    scan_hi = min(len(payload), hi_off)
+    branch_refs: List[Tuple[int, int]] = []
+    for off in range(scan_lo, max(scan_lo, scan_hi - 4), 2):
+        hw1 = struct.unpack_from("<H", payload, off)[0]
+        if (hw1 & 0xF800) != 0xF000:
+            continue
+        hw2 = struct.unpack_from("<H", payload, off + 2)[0]
+        if (hw2 & 0xD000) == 0xD000:
+            pass
+        elif (hw2 & 0xD000) == 0x8000:
+            pass
+        else:
+            continue
+        s_bit = (hw1 >> 10) & 1
+        imm10 = hw1 & 0x3FF
+        j1 = (hw2 >> 13) & 1
+        j2 = (hw2 >> 11) & 1
+        imm11 = hw2 & 0x7FF
+        i1 = (~(j1 ^ s_bit)) & 1
+        i2 = (~(j2 ^ s_bit)) & 1
+        imm = (s_bit << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1)
+        if imm & (1 << 24):
+            imm -= 1 << 25
+        src = base + off
+        tgt = (src + 4 + imm) & 0xFFFFFFFF
+        if code_lo <= tgt < code_hi:
+            branch_refs.append((src, tgt))
+
+    pointer_refs: List[Tuple[int, int]] = []
     for off in range(0, len(payload) - 4, 4):
         v = struct.unpack_from("<I", payload, off)[0]
-        if (v & 1) and code_lo <= (v & ~1) < code_hi:
-            pointer_targets.add(v & ~1)
-    for fn in report.functions.values():
-        if code_lo <= fn.address < code_hi:
-            pointer_targets.add(fn.address)
-    pointer_targets_sorted = sorted(pointer_targets)
-    donors: List[CodeCave] = []
-    seen_starts: Set[int] = set()
-    for ref_addr, _tgt in refs:
-        start = _find_function_start_for_address(ref_addr, report, addr_space, disasm)
-        if start is None or start in seen_starts:
+        target = v & ~1
+        if code_lo <= target < code_hi:
+            pointer_refs.append((base + off, target))
+
+    fn_starts = sorted(report.functions)
+    fallback: List[Tuple[int, int, int]] = []
+    for va, fn in report.functions.items():
+        if fn.isa != InstructionSet.THUMB or fn.size < min_size or fn.size > 0x4000:
             continue
-        seen_starts.add(start)
-        next_candidates = [t for t in pointer_targets_sorted if t > start]
-        next_start = next_candidates[0] if next_candidates else code_hi
-        size = next_start - start
-        if size < min_size:
+        end = va + fn.size
+        if fn.callers:
             continue
-        foff = addr_space.va_to_file_offset(start)
+        if any(va < start < end for start in fn_starts):
+            continue
+        if any(va <= x.target_addr < end for x in report.xrefs):
+            continue
+        if any(va <= tgt < end and not (va <= src < end) for src, tgt in branch_refs):
+            continue
+        if any(va <= tgt < end and not (va <= src < end) for src, tgt in pointer_refs):
+            continue
+        prologue = _linear_thumb_insns(addr_space, disasm, va, min(fn.size, 4))
+        if not prologue:
+            continue
+        if prologue[0].mnemonic not in ("push", "push.w", "stmdb", "stmfd"):
+            continue
+        foff = addr_space.va_to_file_offset(va)
+        if foff is None:
+            continue
+        fallback.append((0 if not fn.string_refs else 1, fn.size, va))
+    fallback.sort()
+    seen_fallback: Set[int] = set()
+    for _has_str, size, va in fallback:
+        if va in seen_fallback:
+            continue
+        seen_fallback.add(va)
+        foff = addr_space.va_to_file_offset(va)
         if foff is None:
             continue
         donors.append(
             CodeCave(
-                address=start,
+                address=va,
                 file_offset=foff,
                 size=size,
                 fill_byte=0,
-                region_name="legacy unlock/menu helper code",
+                region_name="unreferenced dead code function",
             )
         )
-    donors.sort(key=lambda c: c.address)
     return donors
 
 
@@ -1319,11 +1673,10 @@ def build_modern_text_menu_payload(
         prim.video_clear_addr,
         prim.video_set_cursor_addr,
         prim.wdt_restart_addr,
+        prim.delay_ms_addr,
         prim.key_detect_addr,
         prim.key_struct_addr,
-        prim.key_up_offset,
         prim.key_down_offset,
-        prim.key_power_offset,
         prim.g_boot_mode_addr,
     ):
         if required is None:
@@ -1339,23 +1692,15 @@ def build_modern_text_menu_payload(
     b.label("menu_start")
     b.ldr_lit(4, prim.key_struct_addr)
     b.movs_imm(5, 0)
-    b.sub_sp_imm(16)
-
-    b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.str_sp_imm(0, 0)
-    b.ldrh_imm(0, 4, prim.key_power_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.str_sp_imm(0, 4)
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
-    b.str_sp_imm(0, 8)
+    b.mov_reg(6, 0)
 
     b.label("draw")
     b.bl_abs(prim.wdt_restart_addr)
     b.bl_abs(prim.video_clear_addr)
-    b.movs_imm(0, 0)
-    b.movs_imm(1, 0)
+    b.movs_imm(0, 3)
+    b.movs_imm(1, 50)
     b.bl_abs(prim.video_set_cursor_addr)
     b.ldr_label(0, "str_hdr")
     b.bl_abs(prim.video_printf_addr)
@@ -1390,39 +1735,29 @@ def build_modern_text_menu_payload(
 
     b.label("poll")
     b.bl_abs(prim.wdt_restart_addr)
-
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
-    b.ldr_sp_imm(1, 8)
-    b.cmp_reg(0, 1)
-    b.bcc_label(0, "chk_up")
-    b.str_sp_imm(0, 8)
+    b.cmp_reg(0, 6)
+    b.bcc_label(0, "poll")
+    b.mov_reg(6, 0)
     b.cmp_imm(0, 0)
-    b.bcc_label(0, "chk_up")
+    b.bcc_label(0, "poll")
+    b.movs_imm(7, 0)
+
+    b.label("hold_loop")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(0, "short_press")
+    b.adds_imm(7, 1)
+    b.cmp_imm(7, 50)
+    b.bcc_label(1, "hold_loop")
     b.b_label("do_confirm")
 
-    b.label("chk_up")
-    b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.ldr_sp_imm(1, 0)
-    b.cmp_reg(0, 1)
-    b.bcc_label(0, "chk_power")
-    b.str_sp_imm(0, 0)
-    b.cmp_imm(0, 0)
-    b.bcc_label(0, "chk_power")
-    b.b_label("do_nav")
-
-    b.label("chk_power")
-    b.ldrh_imm(0, 4, prim.key_power_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.ldr_sp_imm(1, 4)
-    b.cmp_reg(0, 1)
-    b.bcc_label(0, "poll")
-    b.str_sp_imm(0, 4)
-    b.cmp_imm(0, 0)
-    b.bcc_label(0, "poll")
-
-    b.label("do_nav")
+    b.label("short_press")
     b.adds_imm(5, 1)
     b.cmp_imm(5, 3)
     b.bcc_label(1, "draw")
@@ -1447,8 +1782,8 @@ def build_modern_text_menu_payload(
     b.label("print_start")
     b.bl_abs(prim.wdt_restart_addr)
     b.bl_abs(prim.video_clear_addr)
-    b.movs_imm(0, 0)
-    b.movs_imm(1, 0)
+    b.movs_imm(0, 3)
+    b.movs_imm(1, 50)
     b.bl_abs(prim.video_set_cursor_addr)
     b.mov_reg(0, 6)
     b.bl_abs(prim.video_printf_addr)
@@ -1470,7 +1805,6 @@ def build_modern_text_menu_payload(
     b.label("write_mode")
     b.ldr_lit(2, prim.g_boot_mode_addr)
     b.str_imm(3, 2, 0)
-    b.add_sp_imm(16)
 
     b.label("ret_raw")
     b.pop16(0xF7, pc=True)
@@ -1482,7 +1816,7 @@ def build_modern_text_menu_payload(
         chosen_theme = "neon"
     if vivid:
         theme_label = chosen_theme.upper()
-        hdr_text = f"[ {theme_label} VIVID BOOT MENU ]\n[VOL_UP/POWER: SELECT  VOL_DOWN: OK]\n\n"
+        hdr_text = f"[ {theme_label} VIVID BOOT MENU ]\n[VOLUME KEY: NEXT   HOLD: OK]\n\n"
         strings = [
             ("str_hdr", hdr_text.encode("ascii")),
             ("str_rec_sel", b" >> [Recovery Mode]\n"),
@@ -1497,7 +1831,7 @@ def build_modern_text_menu_payload(
         ]
     else:
         strings = [
-            ("str_hdr", b"Select Boot Mode:\n[VOL_UP/PWR: select.  VOL_DOWN is OK.]\n\n"),
+            ("str_hdr", b"Select Boot Mode:\n[VOLUME KEY: short=next.  HOLD: OK]\n\n"),
             ("str_rec_sel", b" > [Recovery Mode]\n"),
             ("str_rec_un", b"   [Recovery Mode]\n"),
             ("str_fb_sel", b" > [Fastboot Mode]\n"),

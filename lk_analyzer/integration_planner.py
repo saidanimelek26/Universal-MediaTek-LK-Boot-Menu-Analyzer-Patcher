@@ -299,15 +299,20 @@ def _plan_modern_text_boot_menu(
         f"stock comparison/branch. On normal boot it displays Recovery / Fastboot / Normal choices and writes the "
         f"selected existing mode value to g_boot_mode."
     )
+    donor_impact = (
+        "The donor region contains legacy unlock/lock UI helper routines, so those fastboot confirmation commands "
+        "are not available in this patched build; core fastboot commands remain intact."
+        if "legacy" in chosen_cave.region_name.lower()
+        else "The donor function has no callers, branch references, or pointers anywhere in this image."
+    )
     safety_notes.append(
         f"Payload is stored in {len(payload)} bytes inside executable code donor region 0x{chosen_cave.address:08x} "
         f"({chosen_cave.region_name}, {chosen_cave.size} bytes), outside the boot/normal-fastboot path and not inside "
-        f"a referenced data table. The donor region contains legacy unlock/lock UI helper routines, so those fastboot "
-        f"confirmation commands are not available in this patched build; core fastboot commands remain intact."
+        f"a referenced data table. {donor_impact}"
     )
     safety_notes.append(
         f"The menu loop calls the discovered watchdog restart routine 0x{prim.wdt_restart_addr:08x} on every poll and "
-        f"key-wait iteration so the hardware watchdog cannot reset the device while the menu is displayed."
+        f"key-hold wait iteration so the hardware watchdog cannot reset the device while the menu is displayed."
     )
 
     return IntegrationPlan(
