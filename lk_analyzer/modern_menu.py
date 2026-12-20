@@ -58,6 +58,8 @@ class CodeCave:
     size: int
     fill_byte: int
     region_name: str
+    entry_offset: int = 0
+    prefix_bytes: bytes = b""
 
 
 @dataclass
@@ -83,6 +85,7 @@ class ModernTextMenuPrimitives:
     eorx_var: Optional[int] = None
     pixel_format: str = "UNKNOWN"
     bpp: int = 0
+    cursor_is_pixel_xy: bool = False
     key_detect_addr: Optional[int] = None
     key_struct_addr: Optional[int] = None
     key_up_offset: Optional[int] = None
@@ -126,6 +129,7 @@ class ModernTextMenuPrimitives:
             "mt_disp_update": _h(self.mt_disp_update_addr),
             "pixel_format": self.pixel_format,
             "bpp": self.bpp,
+            "cursor_is_pixel_xy": self.cursor_is_pixel_xy,
             "pgd_ptr": _h(self.pgd_ptr_var),
             "fgx": _h(self.fgx_var),
             "bgx": _h(self.bgx_var),
@@ -1675,6 +1679,10 @@ def discover_modern_text_menu_primitives(
     prim.video_printf_addr = printf_addr
     prim.video_clear_addr = clear_addr
     prim.video_set_cursor_addr = cursor_addr
+    if cursor_addr is not None and cursor_addr in report.functions:
+        c_insns = _linear_thumb_insns(addr_space, disasm, cursor_addr, min(report.functions[cursor_addr].size, 96))
+        bl_count = sum(1 for ins in c_insns if ins.mnemonic in ("bl", "blx"))
+        prim.cursor_is_pixel_xy = bl_count >= 2
     if printf_addr is None or clear_addr is None or cursor_addr is None:
         prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
 
@@ -1966,7 +1974,6 @@ def find_modern_code_donors(
             )
     if donors:
         donors.sort(key=lambda c: c.address)
-        return donors
 
     scan_lo = max(0, lo_off)
     scan_hi = min(len(payload), hi_off)
@@ -2005,6 +2012,75 @@ def find_modern_code_donors(
             pointer_refs.append((base + off, target))
 
     fn_starts = sorted(report.functions)
+    diag_markers = (
+        "no dump_reg for module",
+        "init_mrdump_string_buf",
+    )
+    stub_prefix = b"\x00\x20\x70\x47"
+    seen_donor_addrs: Set[int] = {c.address for c in donors}
+    for marker in diag_markers:
+        for va, fn in sorted(report.functions.items()):
+            if va in seen_donor_addrs or fn.isa != InstructionSet.THUMB or (va & 3) != 0:
+                continue
+            if fn.size < min_size + 4:
+                continue
+            if not any(marker in s.lower() for s in fn.string_refs):
+                continue
+            prologue = _linear_thumb_insns(addr_space, disasm, va, min(fn.size, 4))
+            if not prologue or prologue[0].mnemonic not in ("push", "push.w", "stmdb", "stmfd"):
+                continue
+            end = va + fn.size
+            if any(va < start < end for start in fn_starts):
+                continue
+            mid_ptrs = [tgt for src, tgt in pointer_refs if va < tgt < end and not (va <= src < end)]
+            safe_end = min(mid_ptrs) if mid_ptrs else end
+            safe_end = safe_end & ~3
+            safe_size = safe_end - va
+            if safe_size < min_size + 4:
+                continue
+            if any(va < tgt < safe_end and not (va <= src < safe_end) for src, tgt in branch_refs):
+                continue
+            foff = addr_space.va_to_file_offset(va)
+            if foff is None:
+                continue
+            seen_donor_addrs.add(va)
+            donors.append(
+                CodeCave(
+                    address=va,
+                    file_offset=foff,
+                    size=safe_size,
+                    fill_byte=0,
+                    region_name="stub-guarded diagnostic dump helper",
+                    entry_offset=len(stub_prefix),
+                    prefix_bytes=stub_prefix,
+                )
+            )
+
+    if donors:
+        return donors
+
+    def _has_preceding_terminator(target_va: int) -> bool:
+        t_off = target_va - base
+        if t_off < 4:
+            return False
+        candidates = [target_va]
+        if struct.unpack_from("<H", payload, t_off - 2)[0] == 0xBF00 and t_off >= 6:
+            candidates.append(target_va - 2)
+        for end_va in candidates:
+            eo = end_va - base
+            ins2 = list(disasm.disasm_range(payload[eo - 2 : eo], end_va - 2, InstructionSet.THUMB, detail=False, count=1))
+            if ins2 and ins2[0].size == 2:
+                mn, op = ins2[0].mnemonic, ins2[0].op_str
+                if mn in ("bx", "b", "udf") or (mn == "pop" and "pc" in op):
+                    return True
+            ins4 = list(disasm.disasm_range(payload[eo - 4 : eo], end_va - 4, InstructionSet.THUMB, detail=False, count=1))
+            if ins4 and ins4[0].size == 4:
+                mn, op = ins4[0].mnemonic, ins4[0].op_str
+                if mn in ("b.w", "bx.w") or (mn == "pop.w" and "pc" in op):
+                    return True
+        return False
+
+    fn_starts = sorted(report.functions)
     fallback: List[Tuple[int, int, int]] = []
     for va, fn in report.functions.items():
         if fn.isa != InstructionSet.THUMB or fn.size < min_size or fn.size > 0x4000:
@@ -2016,9 +2092,11 @@ def find_modern_code_donors(
             continue
         if any(va <= x.target_addr < end for x in report.xrefs):
             continue
-        if any(va <= tgt < end and not (va <= src < end) for src, tgt in branch_refs):
+        if any(va - 32 <= tgt < end and not (va <= src < end) for src, tgt in branch_refs):
             continue
-        if any(va <= tgt < end and not (va <= src < end) for src, tgt in pointer_refs):
+        if any(va - 16 <= tgt < end and not (va <= src < end) for src, tgt in pointer_refs):
+            continue
+        if not _has_preceding_terminator(va):
             continue
         prologue = _linear_thumb_insns(addr_space, disasm, va, min(fn.size, 4))
         if not prologue:
@@ -2090,7 +2168,7 @@ def _build_vivid_argb8888_payload(
     b.ldr_imm(3, 2, 0)
     b.cmp_imm(3, 0)
     b.bcc_label(0, "go_menu")
-    b.mov_reg(3, 2)
+    b.movs_imm(0, 0)
     b.add_sp_imm(4)
     b.pop_w(0x8FF0)
 
@@ -2153,8 +2231,12 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(0, c_hdr_fg)
     b.ldr_lit(1, c_hdr_bg)
     b.bl_label("set_color")
-    b.movs_imm(0, 2)
-    b.mov_reg(1, 7)
+    if prim.cursor_is_pixel_xy:
+        b.lsls_imm(0, 7, 3)
+        b.movs_imm(1, 32)
+    else:
+        b.movs_imm(0, 2)
+        b.mov_reg(1, 7)
     b.bl_abs(prim.video_set_cursor_addr)
     b.adr_label(0, "str_hdr")
     b.bl_abs(prim.video_printf_addr)
@@ -2171,10 +2253,15 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(0, c_ftr_fg)
     b.ldr_lit(1, c_ftr_bg)
     b.bl_label("set_color")
-    b.mov_reg(0, 9)
-    b.lsrs_imm(0, 0, 4)
-    b.subs_imm(0, 3)
-    b.mov_reg(1, 7)
+    if prim.cursor_is_pixel_xy:
+        b.lsls_imm(0, 7, 3)
+        b.mov_reg(1, 9)
+        b.subs_imm(1, 48)
+    else:
+        b.mov_reg(0, 9)
+        b.lsrs_imm(0, 0, 4)
+        b.subs_imm(0, 3)
+        b.mov_reg(1, 7)
     b.bl_abs(prim.video_set_cursor_addr)
     b.adr_label(0, "str_ftr")
     b.bl_abs(prim.video_printf_addr)
@@ -2284,9 +2371,15 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(0, c_sel_border)
     b.ldr_lit(1, c_bg)
     b.bl_label("set_color")
-    b.mov_reg(0, 6)
-    b.adds_imm(0, 6)
-    b.mov_reg(1, 7)
+    if prim.cursor_is_pixel_xy:
+        b.lsls_imm(0, 7, 3)
+        b.mov_reg(1, 6)
+        b.adds_imm(1, 6)
+        b.lsls_imm(1, 1, 4)
+    else:
+        b.mov_reg(0, 6)
+        b.adds_imm(0, 6)
+        b.mov_reg(1, 7)
     b.bl_abs(prim.video_set_cursor_addr)
 
     b.adr_label(0, "str_cfm")
@@ -2315,6 +2408,7 @@ def _build_vivid_argb8888_payload(
         b.str_imm(3, 2, 0)
 
     b.ldr_lit(3, prim.g_boot_mode_addr)
+    b.ldr_imm(3, 3, 0)
     b.movs_imm(0, 0)
     b.add_sp_imm(4)
     b.pop_w(0x8FF0)
@@ -2390,8 +2484,13 @@ def _build_vivid_argb8888_payload(
     b.ldr_sp_imm(1, 16)
     b.bl_label("set_color")
 
-    b.ldr_sp_imm(0, 0)
-    b.mov_reg(1, 7)
+    if prim.cursor_is_pixel_xy:
+        b.lsls_imm(0, 7, 3)
+        b.ldr_sp_imm(1, 0)
+        b.lsls_imm(1, 1, 4)
+    else:
+        b.ldr_sp_imm(0, 0)
+        b.mov_reg(1, 7)
     b.bl_abs(prim.video_set_cursor_addr)
 
     b.ldr_sp_imm(0, 20)
@@ -2531,7 +2630,7 @@ def build_modern_text_menu_payload(
     b.ldr_imm(3, 2, 0)
     b.cmp_imm(3, 0)
     b.bcc_label(0, "menu_start")
-    b.mov_reg(3, 2)
+    b.movs_imm(0, 0)
     b.add_sp_imm(4)
     b.pop_w(0x8FF0)
 
@@ -2556,8 +2655,12 @@ def build_modern_text_menu_payload(
     b.label("draw")
     b.bl_abs(prim.wdt_restart_addr)
     b.bl_abs(prim.video_clear_addr)
-    b.mov_reg(0, 6)
-    b.movs_imm(1, 0)
+    if prim.cursor_is_pixel_xy:
+        b.movs_imm(0, 0)
+        b.lsls_imm(1, 6, 4)
+    else:
+        b.mov_reg(0, 6)
+        b.movs_imm(1, 0)
     b.bl_abs(prim.video_set_cursor_addr)
     b.ldr_label(0, "str_hdr")
     b.bl_abs(prim.video_printf_addr)
@@ -2652,8 +2755,12 @@ def build_modern_text_menu_payload(
 
     b.bl_abs(prim.wdt_restart_addr)
     b.bl_abs(prim.video_clear_addr)
-    b.mov_reg(0, 6)
-    b.movs_imm(1, 0)
+    if prim.cursor_is_pixel_xy:
+        b.movs_imm(0, 0)
+        b.lsls_imm(1, 6, 4)
+    else:
+        b.mov_reg(0, 6)
+        b.movs_imm(1, 0)
     b.bl_abs(prim.video_set_cursor_addr)
     b.cmp_imm(5, 0)
     b.bcc_label(0, "set_rec")
@@ -2684,6 +2791,7 @@ def build_modern_text_menu_payload(
         b.ldr_lit(2, prim.wdt_mode_reg)
         b.str_imm(3, 2, 0)
     b.ldr_lit(3, prim.g_boot_mode_addr)
+    b.ldr_imm(3, 3, 0)
     b.movs_imm(0, 0)
     b.add_sp_imm(4)
     b.pop_w(0x8FF0)

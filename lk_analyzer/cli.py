@@ -196,6 +196,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"                  device={device.display_name} | slug={device.slug} "
         f"| project={device.project or 'UNKNOWN'} | build={device.build_version or 'UNKNOWN'}"
     )
+    cert_parts = [p.name for p in c.mkimg_parts if "cert" in p.name.lower()]
+    if cert_parts:
+        print(
+            f"                  SECURITY: image contains signed certificate partitions ({', '.join(cert_parts)}); "
+            f"modifying lk invalidates the OEM signature on Verified-Boot-enforced hardware"
+        )
 
     if args.disasm:
         _print_disasm(session, int(args.disasm, 0))
@@ -283,8 +289,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if patch_ready is False or (
         isinstance(patch_ready, str) and patch_ready.strip().lower() in ("n", "false", "0", "no")
     ):
-        print("  [4/5] PATCH     skipped (no verified automatic integration plan)")
-        print("  [5/5] VERIFY    analysis and configuration complete; manual review required")
+        print("  [4/5] PATCH     skipped (no verified safe executable donor region available)")
+        print("  [5/5] VERIFY    analysis and configuration complete; refusing to overwrite unverified code")
         print("=" * 78)
         return 2
 

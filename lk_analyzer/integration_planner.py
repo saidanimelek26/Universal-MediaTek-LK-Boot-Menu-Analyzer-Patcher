@@ -208,18 +208,20 @@ def _plan_modern_text_boot_menu(
     effective_mode = patch_mode
     for try_mode in ([patch_mode, "minimal"] if str(patch_mode).lower() == "vivid-ui" else [patch_mode]):
         for cave in donors:
+            entry_va = cave.address + cave.entry_offset
             try:
                 candidate_payload = build_modern_text_menu_payload(
                     prim,
-                    cave.address,
+                    entry_va,
                     patch_mode=try_mode,
                     theme_name=ui_theme,
                 )
             except Exception:
                 continue
-            if len(candidate_payload) <= cave.size:
+            full_blob = cave.prefix_bytes + candidate_payload
+            if len(full_blob) <= cave.size:
                 chosen_cave = cave
-                payload = candidate_payload
+                payload = full_blob
                 effective_mode = try_mode
                 break
         if chosen_cave is not None:
@@ -245,9 +247,10 @@ def _plan_modern_text_boot_menu(
             charging_warnings=charging_warnings,
         )
 
+    cave_entry_va = chosen_cave.address + chosen_cave.entry_offset
     repl_bytes, repl_ins, enc_err = encode_thumb_bl(
         src_addr=hook.site_addr,
-        target_addr=chosen_cave.address,
+        target_addr=cave_entry_va,
         disasm=session.disassembler,
     )
     if enc_err or repl_bytes is None:
@@ -258,7 +261,7 @@ def _plan_modern_text_boot_menu(
             integration_address=hook.site_addr,
             integration_file_offset=session.addr_space.va_to_file_offset(hook.site_addr),
             integration_isa=InstructionSet.THUMB,
-            branch_target_address=chosen_cave.address,
+            branch_target_address=cave_entry_va,
             original_bytes_hex=hook_orig.hex(),
             original_instruction=hook.original_instruction,
             replacement_bytes_hex=None,
@@ -276,7 +279,7 @@ def _plan_modern_text_boot_menu(
             integration_address=hook.site_addr,
             integration_file_offset=session.addr_space.va_to_file_offset(hook.site_addr),
             integration_isa=InstructionSet.THUMB,
-            branch_target_address=chosen_cave.address,
+            branch_target_address=cave_entry_va,
             original_bytes_hex=hook_orig.hex(),
             original_instruction=hook.original_instruction,
             replacement_bytes_hex=None,
@@ -312,7 +315,12 @@ def _plan_modern_text_boot_menu(
         "The donor region contains legacy unlock/lock UI helper routines, so those fastboot confirmation commands "
         "are not available in this patched build; core fastboot commands remain intact."
         if "legacy" in chosen_cave.region_name.lower()
-        else "The donor function has no callers, branch references, or pointers anywhere in this image."
+        else (
+            f"The donor region is a diagnostic UART register dump helper guarded with a 4-byte return-0 stub at "
+            f"0x{chosen_cave.address:08x}; menu entry starts safely at 0x{cave_entry_va:08x}."
+            if chosen_cave.entry_offset > 0
+            else "The donor function has no callers, branch references, or pointers anywhere in this image."
+        )
     )
     safety_notes.append(
         f"Payload is stored in {len(payload)} bytes inside executable code donor region 0x{chosen_cave.address:08x} "
@@ -330,7 +338,7 @@ def _plan_modern_text_boot_menu(
         integration_address=hook.site_addr,
         integration_file_offset=session.addr_space.va_to_file_offset(hook.site_addr),
         integration_isa=InstructionSet.THUMB,
-        branch_target_address=chosen_cave.address,
+        branch_target_address=cave_entry_va,
         original_bytes_hex=hook_orig.hex(),
         original_instruction=hook.original_instruction,
         replacement_bytes_hex=repl_bytes.hex(),
