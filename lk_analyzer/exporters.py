@@ -3,7 +3,7 @@ from __future__ import annotations
 import pprint
 from pathlib import Path
 
-from .models import AnalysisReport, ConfidenceLevel, InstructionSet
+from .models import AnalysisReport, ConfidenceLevel
 
 
 def export_markdown_report(report: AnalysisReport, output_path: str) -> str:

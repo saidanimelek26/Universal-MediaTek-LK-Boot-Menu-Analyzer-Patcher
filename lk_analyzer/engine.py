@@ -4,7 +4,7 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 from . import __phase__, __version__
 from .arch import DisassemblerBackend, detect_architecture
@@ -17,7 +17,6 @@ from .models import (
     AnalysisReport,
     ConfidenceLevel,
     ExternalEvidenceSummary,
-    FunctionInfo,
     InstructionSet,
     XRef,
     XRefType,

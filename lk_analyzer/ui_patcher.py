@@ -9,14 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .arch import DisassemblerBackend
 from .engine import AnalysisSession
-from .integration_planner import encode_unconditional_branch, plan_boot_menu_integration
-from .models import Architecture, ConfidenceLevel, InstructionSet
+from .integration_planner import plan_boot_menu_integration
+from .models import Architecture, InstructionSet
 from .thumb_builder import Thumb2Builder as _Thumb2Builder
-
-
-from .themes import VIVID_THEMES, UIThemePalette, rgb888_to_rgb565, rgb565_to_argb8888
+from .themes import VIVID_THEMES, UIThemePalette
 
 
 @dataclass

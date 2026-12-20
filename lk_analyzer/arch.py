@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import struct
-from typing import Iterator, List, Optional, Tuple
+from typing import Iterator, List, Tuple
 
 import capstone
 

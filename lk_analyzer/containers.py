@@ -5,7 +5,7 @@ import io
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection

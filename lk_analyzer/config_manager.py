@@ -4,12 +4,12 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from .device_info import DeviceIdentity, detect_device_identity
 from .engine import AnalysisSession
 from .integration_planner import IntegrationPlan, plan_boot_menu_integration
-from .models import Architecture, ConfidenceLevel, InstructionSet
+from .models import Architecture, InstructionSet
 from .modern_menu import discover_modern_text_menu_primitives
 from .ui_patcher import VIVID_THEMES, discover_ui_primitives
 

@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .arch import DisassemblerBackend
 from .engine import AnalysisSession
-from .models import Architecture, ConfidenceLevel, InstructionSet
+from .models import InstructionSet
 from .modern_menu import (
     build_modern_text_menu_payload,
     discover_modern_text_menu_primitives,
