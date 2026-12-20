@@ -205,20 +205,29 @@ def _plan_modern_text_boot_menu(
     donors = find_modern_code_donors(report, session.addr_space, session.disassembler, min_size=256)
     chosen_cave = None
     payload = b""
-    for cave in donors:
-        try:
-            candidate_payload = build_modern_text_menu_payload(
-                prim,
-                cave.address,
-                patch_mode=patch_mode,
-                theme_name=ui_theme,
-            )
-        except Exception:
-            continue
-        if len(candidate_payload) <= cave.size:
-            chosen_cave = cave
-            payload = candidate_payload
+    effective_mode = patch_mode
+    for try_mode in ([patch_mode, "minimal"] if str(patch_mode).lower() == "vivid-ui" else [patch_mode]):
+        for cave in donors:
+            try:
+                candidate_payload = build_modern_text_menu_payload(
+                    prim,
+                    cave.address,
+                    patch_mode=try_mode,
+                    theme_name=ui_theme,
+                )
+            except Exception:
+                continue
+            if len(candidate_payload) <= cave.size:
+                chosen_cave = cave
+                payload = candidate_payload
+                effective_mode = try_mode
+                break
+        if chosen_cave is not None:
             break
+    if effective_mode != patch_mode:
+        safety_notes.append(
+            f"Requested vivid-ui payload exceeded available donor region size; fell back to dual-button watchdog-safe minimal mode ({len(payload)} B)."
+        )
     if chosen_cave is None:
         missing.append("No verified executable code donor region large enough for the injected boot menu payload.")
         return IntegrationPlan(

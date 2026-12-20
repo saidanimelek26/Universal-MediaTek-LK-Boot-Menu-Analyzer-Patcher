@@ -16,7 +16,7 @@ from .models import (
     RegionKind,
 )
 from .regions import AddressSpace
-from .themes import VIVID_THEMES
+from .themes import VIVID_THEMES, UIThemePalette, rgb565_to_argb8888
 from .thumb_builder import Thumb2Builder
 
 _BRANCH_TARGET_RE = re.compile(r"#(0x[0-9a-fA-F]+|\d+)$")
@@ -73,6 +73,15 @@ class ModernTextMenuPrimitives:
     video_set_cursor_addr: Optional[int] = None
     backlight_on_addr: Optional[int] = None
     wdt_restart_addr: Optional[int] = None
+    wdt_disable_addr: Optional[int] = None
+    wdt_mode_reg: Optional[int] = None
+    mt_disp_update_addr: Optional[int] = None
+    pgd_ptr_var: Optional[int] = None
+    fgx_var: Optional[int] = None
+    bgx_var: Optional[int] = None
+    eorx_var: Optional[int] = None
+    pixel_format: str = "UNKNOWN"
+    bpp: int = 0
     key_detect_addr: Optional[int] = None
     key_struct_addr: Optional[int] = None
     key_up_offset: Optional[int] = None
@@ -86,12 +95,25 @@ class ModernTextMenuPrimitives:
     errors: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
+    @property
+    def vivid_ui_ready(self) -> bool:
+        return (
+            self.supported
+            and self.pixel_format in ("ARGB8888", "XRGB8888")
+            and self.bpp == 4
+            and self.pgd_ptr_var is not None
+            and self.fgx_var is not None
+            and self.bgx_var is not None
+            and self.eorx_var is not None
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         def _h(v: Optional[int]) -> Optional[str]:
             return f"0x{v:08x}" if v is not None else None
 
         return {
             "supported": self.supported,
+            "vivid_ui_ready": self.vivid_ui_ready,
             "boot_select": _h(self.boot_select_va),
             "boot_app_init": _h(self.boot_app_init_va),
             "storage_loader": _h(self.storage_loader_va),
@@ -100,8 +122,17 @@ class ModernTextMenuPrimitives:
             "video_printf": _h(self.video_printf_addr),
             "video_clear": _h(self.video_clear_addr),
             "video_set_cursor": _h(self.video_set_cursor_addr),
+            "mt_disp_update": _h(self.mt_disp_update_addr),
+            "pixel_format": self.pixel_format,
+            "bpp": self.bpp,
+            "pgd_ptr": _h(self.pgd_ptr_var),
+            "fgx": _h(self.fgx_var),
+            "bgx": _h(self.bgx_var),
+            "eorx": _h(self.eorx_var),
             "backlight_on": _h(self.backlight_on_addr),
             "wdt_restart": _h(self.wdt_restart_addr),
+            "wdt_disable": _h(self.wdt_disable_addr),
+            "wdt_mode_reg": _h(self.wdt_mode_reg),
             "key_detect": _h(self.key_detect_addr),
             "key_struct": _h(self.key_struct_addr),
             "key_up_offset": self.key_up_offset,
@@ -817,10 +848,10 @@ def _resolve_pc_relative_globals(addr_space: AddressSpace, insns: List[Any]) -> 
             lit = ((ins.address + 4) & ~3) + w
             v = addr_space.read_u32(lit)
             lits[m.group(1)] = (ins.address, v)
-        m2 = re.match(r"^(r\d+), pc$", s)
+        m2 = re.match(r"^(r\d+|sl|sb|fp|ip|lr), pc$", s)
         if m2 and m2.group(1) in lits:
             pa, val = lits[m2.group(1)]
-            if 0 <= ins.address - pa <= 16 and val is not None:
+            if 0 <= ins.address - pa <= 40 and val is not None:
                 results.append((ins.address, (ins.address + 4 + val) & 0xFFFFFFFF))
     return results
 
@@ -1024,7 +1055,11 @@ def _find_video_primitives(
     if all(x is not None for x in legacy):
         return legacy
     fallback = _discover_video_text_primitives_fallback(report, addr_space, disasm)
-    return tuple(a if a is not None else b for a, b in zip(legacy, fallback))  # type: ignore[return-value]
+    return (
+        legacy[0] if legacy[0] is not None else fallback[0],
+        legacy[1] if legacy[1] is not None else fallback[1],
+        legacy[2] if legacy[2] is not None else fallback[2],
+    )
 
 
 def _find_backlight_on(report: AnalysisReport) -> Optional[int]:
@@ -1256,6 +1291,187 @@ def _find_wdt_restart_function(
     return matches[0] if matches else None
 
 
+def _find_wdt_disable_function(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Tuple[Optional[int], Optional[int]]:
+    for va, fn in report.functions.items():
+        if fn.size <= 0 or fn.size > 48 or fn.isa != InstructionSet.THUMB:
+            continue
+        insns = decode_cfg_function(va, report, addr_space, disasm)
+        if not insns:
+            continue
+        has_mode_key = any(
+            ins.mnemonic in ("orr", "orr.w") and "#0x22000000" in ins.op_str.lower()
+            for ins in insns
+        )
+        has_bic_one = any(
+            ins.mnemonic in ("bic", "bic.w") and ins.op_str.lower().endswith("#1")
+            for ins in insns
+        )
+        has_store = any(ins.mnemonic.startswith("str") for ins in insns)
+        if has_mode_key and has_bic_one and has_store:
+            mode_reg: Optional[int] = None
+            low_part: Optional[int] = None
+            high_part: Optional[int] = None
+            for ins in insns:
+                op = ins.op_str.lower()
+                if ins.mnemonic in ("mov", "mov.w", "movw") and "#" in op:
+                    m = re.match(r"^r\d+,\s*#(0x[0-9a-f]+|\d+)$", op.strip())
+                    if m:
+                        low_part = int(m.group(1), 0)
+                elif ins.mnemonic == "movt" and "#" in op:
+                    m = re.match(r"^r\d+,\s*#(0x[0-9a-f]+|\d+)$", op.strip())
+                    if m:
+                        high_part = int(m.group(1), 0)
+            if low_part is not None and high_part is not None:
+                mode_reg = ((high_part & 0xFFFF) << 16) | (low_part & 0xFFFF)
+            return va, mode_reg
+    return None, None
+
+
+def _discover_cfb_console_32bit_globals(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    clear_va: Optional[int],
+    cursor_va: Optional[int],
+) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int], Optional[int], str, int]:
+    pgd_ptr_var: Optional[int] = None
+    fgx_var: Optional[int] = None
+    bgx_var: Optional[int] = None
+    eorx_var: Optional[int] = None
+    mt_disp_update_addr: Optional[int] = None
+    pixel_format = "UNKNOWN"
+    bpp = 0
+
+    if clear_va is not None and clear_va in report.functions:
+        cins = _linear_thumb_insns(addr_space, disasm, clear_va, report.functions[clear_va].size)
+        for _ia, tgt in _resolve_pc_relative_globals(addr_space, cins):
+            if check_bss_range(report, tgt):
+                pgd_ptr_var = tgt
+                break
+        if cins and cins[-1].mnemonic in ("b.w", "b"):
+            mt_disp_update_addr = _branch_target(cins[-1].op_str)
+
+    if cursor_va is not None and cursor_va in report.functions:
+        drv_va: Optional[int] = None
+        for caller_va in report.functions[cursor_va].callers:
+            cfn = report.functions.get(caller_va)
+            if cfn is None or cfn.isa != InstructionSet.THUMB:
+                continue
+            cins = _linear_thumb_insns(addr_space, disasm, caller_va, cfn.size)
+            if any(i.mnemonic == "tbb" for i in cins):
+                drv_va = caller_va
+                break
+        if drv_va is not None:
+            dfn = report.functions[drv_va]
+            dins = _linear_thumb_insns(addr_space, disasm, drv_va, dfn.size)
+            pic_map = dict(_resolve_pc_relative_globals(addr_space, dins))
+            for idx, ins in enumerate(dins):
+                if ins.mnemonic in ("movw", "mov") and "#0xa0a0" in ins.op_str.lower():
+                    reg_map: Dict[str, int] = {}
+                    for j in range(max(0, idx - 3), min(len(dins), idx + 14)):
+                        ji = dins[j]
+                        if ji.mnemonic == "add" and ji.op_str.strip().endswith(", pc") and ji.address in pic_map:
+                            reg_map[ji.op_str.split(",")[0].strip()] = pic_map[ji.address]
+                    for j in range(idx, min(len(dins), idx + 18)):
+                        ji = dins[j]
+                        if ji.mnemonic == "str" and ji.op_str.strip().startswith("r5, ["):
+                            base_r = ji.op_str.split("[", 1)[1].rstrip("]")
+                            if base_r in reg_map:
+                                fgx_var = reg_map[base_r]
+                        elif ji.mnemonic in ("str.w", "str") and ji.op_str.strip().startswith("r8, ["):
+                            base_r = ji.op_str.split("[", 1)[1].rstrip("]")
+                            if base_r in reg_map:
+                                bgx_var = reg_map[base_r]
+                    if fgx_var is None or bgx_var is None:
+                        vals = list(reg_map.values())
+                        if len(vals) >= 2:
+                            fgx_var = fgx_var or vals[0]
+                            bgx_var = bgx_var or vals[1]
+                    break
+            for idx, ins in enumerate(dins):
+                if ins.mnemonic == "str.w" and "r3, [sl]" in ins.op_str:
+                    for j in range(max(0, idx - 16), idx):
+                        ji = dins[j]
+                        if ji.mnemonic == "add" and ji.op_str.strip() in ("sl, pc", "r10, pc"):
+                            if ji.address in pic_map:
+                                eorx_var = pic_map[ji.address]
+                                break
+                    break
+            if eorx_var is None:
+                for idx, ins in enumerate(dins):
+                    if ins.mnemonic == "eor.w":
+                        for j in range(max(0, idx - 25), idx):
+                            ji = dins[j]
+                            if ji.mnemonic == "ldr.w" and "sl," in ji.op_str:
+                                m_sl = _LDR_PC_RE.match(ji.op_str.strip())
+                                if m_sl:
+                                    w = int(m_sl.group(2), 0) if m_sl.group(2) else 0
+                                    lit = ((ji.address + 4) & ~3) + w
+                                    lv = addr_space.read_u32(lit)
+                                    if lv is not None:
+                                        for k in range(j + 1, min(len(dins), j + 10)):
+                                            if dins[k].mnemonic == "add" and dins[k].op_str.strip().startswith("sl, pc"):
+                                                eorx_var = (dins[k].address + 4 + lv) & 0xFFFFFFFF
+                                                break
+                                break
+            for idx, ins in enumerate(dins):
+                if ins.mnemonic == "str" and "#0x28]" in ins.op_str:
+                    break
+            for ins in dins:
+                if ins.mnemonic == "bl":
+                    tgt = _branch_target(ins.op_str)
+                    if tgt is None or tgt not in report.functions:
+                        continue
+                    tfn = report.functions[tgt]
+                    if tfn.size > 160 or tfn.isa != InstructionSet.THUMB:
+                        continue
+                    tins = _linear_thumb_insns(addr_space, disasm, tgt, tfn.size)
+                    t_ops = " ".join(i.op_str for i in tins)
+                    if "#0x28]" in t_ops and "#0x2c]" in t_ops and "#0x38]" in t_ops and "#0x3c]" in t_ops:
+                        reg_imm: Dict[str, int] = {}
+                        gdf_idx: Optional[int] = None
+                        for ti in tins:
+                            if ti.mnemonic in ("movs", "mov") and "#" in ti.op_str:
+                                parts = [p.strip() for p in ti.op_str.split(",")]
+                                if len(parts) == 2 and parts[1].startswith("#"):
+                                    pv = _parse_num(parts[1])
+                                    if pv is not None:
+                                        reg_imm[parts[0]] = pv
+                            elif ti.mnemonic == "str" and "#0x28]" in ti.op_str:
+                                sr = ti.op_str.split(",")[0].strip()
+                                gdf_idx = reg_imm.get(sr)
+                        if gdf_idx == 3:
+                            pixel_format = "ARGB8888"
+                            bpp = 4
+                        elif gdf_idx == 2:
+                            pixel_format = "RGB565"
+                            bpp = 2
+                        elif gdf_idx == 4:
+                            pixel_format = "XRGB8888"
+                            bpp = 4
+                        break
+            if fgx_var is None and eorx_var is not None and bgx_var is not None:
+                pass
+            if fgx_var is not None and bgx_var is not None and eorx_var is None:
+                for ins in dins:
+                    if ins.address in pic_map:
+                        cand_va = pic_map[ins.address]
+                        if (
+                            cand_va != pgd_ptr_var
+                            and cand_va != fgx_var
+                            and cand_va != bgx_var
+                            and check_bss_range(report, cand_va)
+                            and abs(cand_va - fgx_var) <= 0x40
+                        ):
+                            pass
+
+    return pgd_ptr_var, fgx_var, bgx_var, eorx_var, mt_disp_update_addr, pixel_format, bpp
+
+
 def discover_modern_text_menu_primitives(
     report: AnalysisReport,
     addr_space: AddressSpace,
@@ -1339,6 +1555,16 @@ def discover_modern_text_menu_primitives(
     prim.wdt_restart_addr = _find_wdt_restart_function(report, addr_space, disasm)
     if prim.wdt_restart_addr is None:
         prim.errors.append("Watchdog restart/pet routine not verified.")
+    prim.wdt_disable_addr, prim.wdt_mode_reg = _find_wdt_disable_function(report, addr_space, disasm)
+    (
+        prim.pgd_ptr_var,
+        prim.fgx_var,
+        prim.bgx_var,
+        prim.eorx_var,
+        prim.mt_disp_update_addr,
+        prim.pixel_format,
+        prim.bpp,
+    ) = _discover_cfb_console_32bit_globals(report, addr_space, disasm, printf_addr and clear_addr, cursor_addr)
     prim.delay_ms_addr = _find_delay_ms_function(
         report, addr_space, disasm, boot_select_va, key_detect_va
     )
@@ -1371,10 +1597,19 @@ def discover_modern_text_menu_primitives(
             f"Recovery={prim.recovery_value}, Fastboot=0x{prim.fastboot_value:x}, Normal={prim.normal_value}."
         )
         prim.notes.append(
-            f"Menu controls use single-key edge-triggered polling on offset 0x{prim.key_down_offset:x} "
-            f"(recovery/Volume Down matrix key): short press moves the selection, hold confirms via "
-            f"delay routine 0x{(prim.delay_ms_addr or 0):08x}."
+            f"Menu controls use BOTH volume keys: offset 0x{prim.key_down_offset:x} (VOL+ / recovery key) moves to "
+            f"the next option, offset 0x{prim.key_up_offset:x} (VOL- / factory key) confirms selection."
         )
+        if prim.wdt_disable_addr is not None:
+            prim.notes.append(
+                f"Watchdog protection: disables AP WDT via 0x{prim.wdt_disable_addr:08x} during menu wait, "
+                f"pets via 0x{(prim.wdt_restart_addr or 0):08x} on every loop iteration, and restores WDT mode on exit."
+            )
+        if prim.vivid_ui_ready:
+            prim.notes.append(
+                f"True 32-bit {prim.pixel_format} vivid UI enabled (pGD=0x{prim.pgd_ptr_var:08x}, "
+                f"fgx=0x{prim.fgx_var:08x}, bgx=0x{prim.bgx_var:08x}, eorx=0x{prim.eorx_var:08x})."
+            )
     return prim
 
 
@@ -1660,6 +1895,411 @@ def find_modern_code_donors(
     return donors
 
 
+def _build_vivid_argb8888_payload(
+    prim: ModernTextMenuPrimitives,
+    base_va: int,
+    theme: UIThemePalette,
+) -> bytes:
+    assert prim.video_printf_addr is not None
+    assert prim.video_set_cursor_addr is not None
+    assert prim.wdt_restart_addr is not None
+    assert prim.delay_ms_addr is not None
+    assert prim.key_detect_addr is not None
+    assert prim.key_struct_addr is not None
+    assert prim.key_up_offset is not None
+    assert prim.key_down_offset is not None
+    assert prim.g_boot_mode_addr is not None
+    assert prim.pgd_ptr_var is not None
+    assert prim.fgx_var is not None
+    assert prim.bgx_var is not None
+    assert prim.eorx_var is not None
+
+    c_bg = rgb565_to_argb8888(theme.bg)
+    c_hdr_bg = rgb565_to_argb8888(theme.header_bg)
+    c_hdr_fg = rgb565_to_argb8888(theme.header_fg)
+    c_accent = rgb565_to_argb8888(theme.accent_bar)
+    c_ftr_bg = rgb565_to_argb8888(theme.footer_bg)
+    c_ftr_fg = rgb565_to_argb8888(theme.footer_fg)
+    c_unsel_bg = rgb565_to_argb8888(theme.card_unsel_bg)
+    c_unsel_fg = rgb565_to_argb8888(theme.card_unsel_fg)
+    c_sel_border = rgb565_to_argb8888(theme.card_sel_border)
+    c_sel_fg = rgb565_to_argb8888(theme.card_sel_fg)
+    c_rec_bg = rgb565_to_argb8888(theme.card_recovery_bg)
+    c_fb_bg = rgb565_to_argb8888(theme.card_fastboot_bg)
+    c_norm_bg = rgb565_to_argb8888(theme.card_normal_bg)
+
+    b = Thumb2Builder(base_va)
+    b.push_w(0x4FF8)
+
+    b.ldr_lit(2, prim.g_boot_mode_addr)
+    b.ldr_imm(3, 2, 0)
+    b.cmp_imm(3, 0)
+    b.bcc_label(0, "go_menu")
+    b.pop_w(0x8FF8)
+
+    b.label("go_menu")
+    if prim.wdt_mode_reg is not None:
+        b.ldr_lit(2, prim.wdt_mode_reg)
+        b.ldr_imm(3, 2, 0)
+        b.str_sp_imm(3, 0)
+    if prim.wdt_disable_addr is not None:
+        b.bl_abs(prim.wdt_disable_addr)
+    b.bl_abs(prim.wdt_restart_addr)
+
+    b.ldr_lit(4, prim.key_struct_addr)
+    b.ldr_lit(3, prim.pgd_ptr_var)
+    b.ldr_imm(8, 3, 0)
+    b.ldr_imm(10, 8, 0x38)
+    b.ldr_imm(9, 8, 0x3C)
+
+    b.mov_reg(0, 9)
+    b.lsrs_imm(6, 0, 5)
+    b.subs_imm(6, 7)
+
+    b.mov_reg(0, 10)
+    b.lsrs_imm(7, 0, 3)
+    b.subs_imm(7, 28)
+    b.bcc_label(10, "col_ok")
+    b.movs_imm(7, 0)
+    b.label("col_ok")
+    b.lsrs_imm(7, 7, 1)
+
+    b.mov_reg(0, 10)
+    b.lsrs_imm(11, 0, 3)
+
+    b.movs_imm(5, 0)
+
+    b.ldr_lit(0, c_bg)
+    b.mov_reg(12, 0)
+    b.movs_imm(0, 0)
+    b.mov_reg(1, 9)
+    b.movs_imm(2, 0)
+    b.mov_reg(3, 10)
+    b.bl_label("fill_box")
+
+    b.ldr_lit(0, c_hdr_bg)
+    b.mov_reg(12, 0)
+    b.movs_imm(0, 0)
+    b.movs_imm(1, 80)
+    b.movs_imm(2, 0)
+    b.mov_reg(3, 10)
+    b.bl_label("fill_box")
+
+    b.ldr_lit(0, c_accent)
+    b.mov_reg(12, 0)
+    b.movs_imm(0, 80)
+    b.movs_imm(1, 8)
+    b.movs_imm(2, 0)
+    b.mov_reg(3, 10)
+    b.bl_label("fill_box")
+
+    b.ldr_lit(0, c_hdr_fg)
+    b.ldr_lit(1, c_hdr_bg)
+    b.bl_label("set_color")
+    b.movs_imm(0, 2)
+    b.mov_reg(1, 7)
+    b.bl_abs(prim.video_set_cursor_addr)
+    b.adr_label(0, "str_hdr")
+    b.bl_abs(prim.video_printf_addr)
+
+    b.ldr_lit(0, c_ftr_bg)
+    b.mov_reg(12, 0)
+    b.mov_reg(0, 9)
+    b.subs_imm(0, 80)
+    b.movs_imm(1, 80)
+    b.movs_imm(2, 0)
+    b.mov_reg(3, 10)
+    b.bl_label("fill_box")
+
+    b.ldr_lit(0, c_ftr_fg)
+    b.ldr_lit(1, c_ftr_bg)
+    b.bl_label("set_color")
+    b.mov_reg(0, 9)
+    b.lsrs_imm(0, 0, 4)
+    b.subs_imm(0, 3)
+    b.mov_reg(1, 7)
+    b.bl_abs(prim.video_set_cursor_addr)
+    b.adr_label(0, "str_ftr")
+    b.bl_abs(prim.video_printf_addr)
+
+    b.bl_label("draw_cards")
+
+    if prim.backlight_on_addr is not None:
+        b.movs_imm(0, 0xFF)
+        b.bl_abs(prim.backlight_on_addr)
+
+    b.label("wait_init_rel")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "init_delay")
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(0, "poll_loop")
+    b.label("init_delay")
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.b_label("wait_init_rel")
+
+    b.label("poll_loop")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "nav_rel")
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "ok_rel")
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.b_label("poll_loop")
+
+    b.label("nav_rel")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "nav_rel")
+    b.adds_imm(5, 1)
+    b.cmp_imm(5, 3)
+    b.bcc_label(11, "sel_ok")
+    b.movs_imm(5, 0)
+    b.label("sel_ok")
+    b.bl_label("draw_cards")
+    b.b_label("poll_loop")
+
+    b.label("ok_rel")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "ok_rel")
+
+    b.ldr_lit(0, c_bg)
+    b.mov_reg(12, 0)
+    b.movs_imm(0, 0)
+    b.mov_reg(1, 9)
+    b.movs_imm(2, 0)
+    b.mov_reg(3, 10)
+    b.bl_label("fill_box")
+
+    b.ldr_lit(0, c_sel_border)
+    b.ldr_lit(1, c_bg)
+    b.bl_label("set_color")
+    b.mov_reg(0, 6)
+    b.adds_imm(0, 6)
+    b.mov_reg(1, 7)
+    b.bl_abs(prim.video_set_cursor_addr)
+
+    b.adr_label(0, "str_cfm")
+    b.movs_imm(1, 29)
+    b.muls(1, 5)
+    b.adds_reg(0, 0, 1)
+    b.bl_abs(prim.video_printf_addr)
+
+    b.ldr_lit(0, 0xFFFFFFFF)
+    b.ldr_lit(1, 0xFF000000)
+    b.bl_label("set_color")
+
+    b.adr_label(3, "tbl_modes")
+    b.ldrb_reg(2, 3, 5)
+    b.ldr_lit(3, prim.g_boot_mode_addr)
+    b.str_imm(2, 3, 0)
+
+    b.bl_abs(prim.wdt_restart_addr)
+    if prim.wdt_mode_reg is not None:
+        b.ldr_sp_imm(3, 0)
+        b.ldr_lit(2, 0x00FFFFFF)
+        b.and_w_reg(3, 3, 2)
+        b.ldr_lit(2, 0x22000000)
+        b.orr_w_reg(3, 3, 2)
+        b.ldr_lit(2, prim.wdt_mode_reg)
+        b.str_imm(3, 2, 0)
+
+    b.movs_imm(0, 0)
+    b.pop_w(0x8FF8)
+
+    b.label("draw_cards")
+    b.push16(0x10, lr=True)
+    b.sub_sp_imm(24)
+    b.movs_imm(4, 0)
+
+    b.label("card_loop")
+    b.bl_abs(prim.wdt_restart_addr)
+
+    b.lsls_imm(0, 4, 2)
+    b.adds_reg(0, 0, 4)
+    b.adds_reg(0, 0, 4)
+    b.adds_reg(0, 0, 6)
+    b.str_sp_imm(0, 0)
+    b.lsls_imm(0, 0, 4)
+    b.subs_imm(0, 24)
+    b.str_sp_imm(0, 4)
+
+    b.mov_reg(3, 10)
+    b.sub_w_reg(3, 3, 11)
+    b.sub_w_reg(3, 3, 11)
+    b.str_sp_imm(3, 8)
+
+    b.cmp_reg(4, 5)
+    b.bcc_label(1, "card_unsel")
+
+    b.ldr_lit(0, c_sel_border)
+    b.mov_reg(12, 0)
+    b.adr_label(2, "tbl_sel_bg")
+    b.lsls_imm(1, 4, 2)
+    b.ldr_reg(1, 2, 1)
+    b.ldr_lit(0, c_sel_fg)
+    b.mov_reg(2, 4)
+    b.b_label("card_paint")
+
+    b.label("card_unsel")
+    b.ldr_lit(0, c_bg)
+    b.mov_reg(12, 0)
+    b.ldr_lit(1, c_unsel_bg)
+    b.ldr_lit(0, c_unsel_fg)
+    b.adds_imm3(2, 4, 3)
+
+    b.label("card_paint")
+    b.str_sp_imm(0, 12)
+    b.str_sp_imm(1, 16)
+    b.movs_imm(0, 29)
+    b.muls(2, 0)
+    b.adr_label(0, "str_cards")
+    b.adds_reg(2, 0, 2)
+    b.str_sp_imm(2, 20)
+
+    b.ldr_sp_imm(0, 4)
+    b.subs_imm(0, 4)
+    b.movs_imm(1, 72)
+    b.mov_reg(2, 11)
+    b.subs_imm(2, 4)
+    b.ldr_sp_imm(3, 8)
+    b.adds_imm(3, 8)
+    b.bl_label("fill_box")
+
+    b.ldr_sp_imm(1, 16)
+    b.mov_reg(12, 1)
+    b.ldr_sp_imm(0, 4)
+    b.movs_imm(1, 64)
+    b.mov_reg(2, 11)
+    b.ldr_sp_imm(3, 8)
+    b.bl_label("fill_box")
+
+    b.ldr_sp_imm(0, 12)
+    b.ldr_sp_imm(1, 16)
+    b.bl_label("set_color")
+
+    b.ldr_sp_imm(0, 0)
+    b.mov_reg(1, 7)
+    b.bl_abs(prim.video_set_cursor_addr)
+
+    b.ldr_sp_imm(0, 20)
+    b.bl_abs(prim.video_printf_addr)
+
+    b.adds_imm(4, 1)
+    b.cmp_imm(4, 3)
+    b.bcc_label(11, "card_loop")
+    b.add_sp_imm(24)
+    b.pop16(0x10, pc=True)
+
+    b.label("set_color")
+    b.mov_reg(2, 0)
+    b.eors(2, 1)
+    c_min = min(prim.fgx_var, prim.bgx_var, prim.eorx_var)
+    c_max = max(prim.fgx_var, prim.bgx_var, prim.eorx_var)
+    if (
+        (c_max - c_min) <= 124
+        and ((prim.fgx_var - c_min) & 3) == 0
+        and ((prim.bgx_var - c_min) & 3) == 0
+        and ((prim.eorx_var - c_min) & 3) == 0
+    ):
+        b.ldr_lit(3, c_min)
+        b.str_imm(0, 3, prim.fgx_var - c_min)
+        b.str_imm(1, 3, prim.bgx_var - c_min)
+        b.str_imm(2, 3, prim.eorx_var - c_min)
+    else:
+        b.ldr_lit(3, prim.fgx_var)
+        b.str_imm(0, 3, 0)
+        b.ldr_lit(3, prim.bgx_var)
+        b.str_imm(1, 3, 0)
+        b.ldr_lit(3, prim.eorx_var)
+        b.str_imm(2, 3, 0)
+    b.emit16(0x4770)
+
+    b.label("fill_box")
+    b.push16(0x70, lr=False)
+    b.cmp_imm(1, 0)
+    b.bcc_label(13, "fb_done")
+    b.cmp_imm(3, 0)
+    b.bcc_label(13, "fb_done")
+    b.ldr_imm(4, 8, 0x0C)
+    b.ldr_imm(5, 8, 0x38)
+    b.mla(0, 0, 5, 2)
+    b.lsls_imm(0, 0, 2)
+    b.adds_reg(4, 4, 0)
+    b.lsls_imm(5, 5, 2)
+    b.label("fb_row")
+    b.mov_reg(6, 4)
+    b.mov_reg(0, 3)
+    b.label("fb_col")
+    b.str_post4(12, 6)
+    b.subs_imm(0, 1)
+    b.bcc_label(1, "fb_col")
+    b.adds_reg(4, 4, 5)
+    b.subs_imm(1, 1)
+    b.bcc_label(1, "fb_row")
+    b.label("fb_done")
+    b.pop16(0x70, pc=False)
+    b.emit16(0x4770)
+
+    b.align4()
+    b.label("tbl_sel_bg")
+    b.emit_word(c_rec_bg)
+    b.emit_word(c_fb_bg)
+    b.emit_word(c_norm_bg)
+
+    b.label("tbl_modes")
+    b.emit_bytes_raw(bytes([prim.recovery_value & 0xFF, prim.fastboot_value & 0xFF, prim.normal_value & 0xFF, 0]))
+
+    b.align4()
+    b.label("str_hdr")
+    b.emit_bytes_raw(b"  BOOT MENU | SELECT MODE   \x00")
+    b.align4()
+    b.label("str_ftr")
+    b.emit_bytes_raw(b" VOL+: Next | VOL-: Select  \x00")
+    b.align4()
+    b.label("str_cards")
+    for s in (
+        b" >> [ 1. RECOVERY MODE ] << \x00",
+        b" >> [ 2. FASTBOOT MODE ] << \x00",
+        b" >> [ 3.  NORMAL BOOT  ] << \x00",
+        b"    [ 1. RECOVERY MODE ]    \x00",
+        b"    [ 2. FASTBOOT MODE ]    \x00",
+        b"    [ 3.  NORMAL BOOT  ]    \x00",
+    ):
+        assert len(s) == 29
+        b.emit_bytes_raw(s)
+    b.align4()
+    b.label("str_cfm")
+    for s in (
+        b"    Starting Recovery...    \x00",
+        b"    Starting Fastboot...    \x00",
+        b"    Starting System...      \x00",
+    ):
+        assert len(s) == 29
+        b.emit_bytes_raw(s)
+
+    return b.finalize()
+
+
 def build_modern_text_menu_payload(
     prim: ModernTextMenuPrimitives,
     base_va: int,
@@ -1676,31 +2316,52 @@ def build_modern_text_menu_payload(
         prim.delay_ms_addr,
         prim.key_detect_addr,
         prim.key_struct_addr,
+        prim.key_up_offset,
         prim.key_down_offset,
         prim.g_boot_mode_addr,
     ):
         if required is None:
             raise ValueError("Missing modern text menu primitive address.")
 
+    vivid = str(patch_mode).lower() == "vivid-ui"
+    chosen_theme = str(theme_name).lower()
+    if chosen_theme not in VIVID_THEMES:
+        chosen_theme = "neon"
+
+    if vivid and prim.vivid_ui_ready:
+        return _build_vivid_argb8888_payload(prim, base_va, VIVID_THEMES[chosen_theme])
+
     b = Thumb2Builder(base_va)
-    b.push16(0xF7, lr=True)
+    b.push_w(0x4FF8)
     b.ldr_lit(2, prim.g_boot_mode_addr)
     b.ldr_imm(3, 2, 0)
     b.cmp_imm(3, 0)
     b.bcc_label(0, "menu_start")
-    b.pop16(0xF7, pc=True)
+    b.pop_w(0x8FF8)
+
     b.label("menu_start")
+    if prim.wdt_mode_reg is not None:
+        b.ldr_lit(2, prim.wdt_mode_reg)
+        b.ldr_imm(3, 2, 0)
+        b.str_sp_imm(3, 0)
+    if prim.wdt_disable_addr is not None:
+        b.bl_abs(prim.wdt_disable_addr)
+    b.bl_abs(prim.wdt_restart_addr)
     b.ldr_lit(4, prim.key_struct_addr)
     b.movs_imm(5, 0)
-    b.ldrh_imm(0, 4, prim.key_down_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.mov_reg(6, 0)
+    b.movs_imm(6, 2)
+    if prim.pgd_ptr_var is not None:
+        b.ldr_lit(3, prim.pgd_ptr_var)
+        b.ldr_imm(3, 3, 0)
+        b.ldr_imm(3, 3, 0x3C)
+        b.lsrs_imm(6, 3, 5)
+        b.subs_imm(6, 4)
 
     b.label("draw")
     b.bl_abs(prim.wdt_restart_addr)
     b.bl_abs(prim.video_clear_addr)
-    b.movs_imm(0, 3)
-    b.movs_imm(1, 50)
+    b.mov_reg(0, 6)
+    b.movs_imm(1, 0)
     b.bl_abs(prim.video_set_cursor_addr)
     b.ldr_label(0, "str_hdr")
     b.bl_abs(prim.video_printf_addr)
@@ -1708,13 +2369,13 @@ def build_modern_text_menu_payload(
     b.bcc_label(0, "draw_rec")
     b.cmp_imm(5, 1)
     b.bcc_label(0, "draw_fb")
-    b.ldr_label(0, "str_norm_sel")
-    b.bl_abs(prim.video_printf_addr)
     b.ldr_label(0, "str_rec_un")
     b.bl_abs(prim.video_printf_addr)
     b.ldr_label(0, "str_fb_un")
     b.bl_abs(prim.video_printf_addr)
-    b.b_label("poll")
+    b.ldr_label(0, "str_norm_sel")
+    b.bl_abs(prim.video_printf_addr)
+    b.b_label("wait_rel_or_poll")
 
     b.label("draw_rec")
     b.ldr_label(0, "str_rec_sel")
@@ -1723,7 +2384,7 @@ def build_modern_text_menu_payload(
     b.bl_abs(prim.video_printf_addr)
     b.ldr_label(0, "str_norm_un")
     b.bl_abs(prim.video_printf_addr)
-    b.b_label("poll")
+    b.b_label("wait_rel_or_poll")
 
     b.label("draw_fb")
     b.ldr_label(0, "str_rec_un")
@@ -1733,115 +2394,111 @@ def build_modern_text_menu_payload(
     b.ldr_label(0, "str_norm_un")
     b.bl_abs(prim.video_printf_addr)
 
+    b.label("wait_rel_or_poll")
+    if prim.backlight_on_addr is not None and False:
+        b.movs_imm(0, 0xFF)
+        b.bl_abs(prim.backlight_on_addr)
+    b.label("wait_init_rel")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "init_wait")
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(0, "poll")
+    b.label("init_wait")
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.b_label("wait_init_rel")
+
     b.label("poll")
     b.bl_abs(prim.wdt_restart_addr)
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
-    b.cmp_reg(0, 6)
-    b.bcc_label(0, "poll")
-    b.mov_reg(6, 0)
     b.cmp_imm(0, 0)
-    b.bcc_label(0, "poll")
-    b.movs_imm(7, 0)
+    b.bcc_label(1, "nav_rel")
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "ok_rel")
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.b_label("poll")
 
-    b.label("hold_loop")
+    b.label("nav_rel")
     b.bl_abs(prim.wdt_restart_addr)
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(0, "short_press")
-    b.adds_imm(7, 1)
-    b.cmp_imm(7, 50)
-    b.bcc_label(1, "hold_loop")
-    b.b_label("do_confirm")
-
-    b.label("short_press")
+    b.bcc_label(1, "nav_rel")
     b.adds_imm(5, 1)
     b.cmp_imm(5, 3)
     b.bcc_label(1, "draw")
     b.movs_imm(5, 0)
     b.b_label("draw")
 
-    b.label("do_confirm")
-    b.cmp_imm(5, 0)
-    b.bcc_label(0, "msg_rec")
-    b.cmp_imm(5, 1)
-    b.bcc_label(0, "msg_fb")
-    b.ldr_label(6, "str_start_norm")
-    b.b_label("print_start")
+    b.label("ok_rel")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.movs_imm(0, 20)
+    b.bl_abs(prim.delay_ms_addr)
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.cmp_imm(0, 0)
+    b.bcc_label(1, "ok_rel")
 
-    b.label("msg_rec")
-    b.ldr_label(6, "str_start_rec")
-    b.b_label("print_start")
-
-    b.label("msg_fb")
-    b.ldr_label(6, "str_start_fb")
-
-    b.label("print_start")
     b.bl_abs(prim.wdt_restart_addr)
     b.bl_abs(prim.video_clear_addr)
-    b.movs_imm(0, 3)
-    b.movs_imm(1, 50)
-    b.bl_abs(prim.video_set_cursor_addr)
     b.mov_reg(0, 6)
-    b.bl_abs(prim.video_printf_addr)
-
+    b.movs_imm(1, 0)
+    b.bl_abs(prim.video_set_cursor_addr)
     b.cmp_imm(5, 0)
     b.bcc_label(0, "set_rec")
     b.cmp_imm(5, 1)
     b.bcc_label(0, "set_fb")
-    b.movs_imm(3, prim.normal_value)
+    b.ldr_label(0, "str_start_norm")
+    b.movs_imm(5, prim.normal_value)
     b.b_label("write_mode")
-
     b.label("set_rec")
-    b.movs_imm(3, prim.recovery_value)
+    b.ldr_label(0, "str_start_rec")
+    b.movs_imm(5, prim.recovery_value)
     b.b_label("write_mode")
-
     b.label("set_fb")
-    b.movs_imm(3, prim.fastboot_value)
+    b.ldr_label(0, "str_start_fb")
+    b.movs_imm(5, prim.fastboot_value)
 
     b.label("write_mode")
+    b.bl_abs(prim.video_printf_addr)
     b.ldr_lit(2, prim.g_boot_mode_addr)
-    b.str_imm(3, 2, 0)
-
-    b.label("ret_raw")
-    b.pop16(0xF7, pc=True)
+    b.str_imm(5, 2, 0)
+    b.bl_abs(prim.wdt_restart_addr)
+    if prim.wdt_mode_reg is not None:
+        b.ldr_sp_imm(3, 0)
+        b.ldr_lit(2, 0x00FFFFFF)
+        b.emit32(0xEA03, 0x0302)
+        b.ldr_lit(2, 0x22000000)
+        b.emit32(0xEA43, 0x0302)
+        b.ldr_lit(2, prim.wdt_mode_reg)
+        b.str_imm(3, 2, 0)
+    b.movs_imm(0, 0)
+    b.pop_w(0x8FF8)
 
     b.align4()
-    vivid = str(patch_mode).lower() == "vivid-ui"
-    chosen_theme = str(theme_name).lower()
-    if vivid and chosen_theme not in VIVID_THEMES:
-        chosen_theme = "neon"
-    if vivid:
-        theme_label = chosen_theme.upper()
-        hdr_text = f"[ {theme_label} VIVID BOOT MENU ]\n[VOLUME KEY: NEXT   HOLD: OK]\n\n"
-        strings = [
-            ("str_hdr", hdr_text.encode("ascii")),
-            ("str_rec_sel", b" >> [Recovery Mode]\n"),
-            ("str_rec_un", b"    [Recovery Mode]\n"),
-            ("str_fb_sel", b" >> [Fastboot Mode]\n"),
-            ("str_fb_un", b"    [Fastboot Mode]\n"),
-            ("str_norm_sel", b" >> [Normal Boot]\n"),
-            ("str_norm_un", b"    [Normal Boot]\n"),
-            ("str_start_rec", b"\n  Starting Recovery...\n"),
-            ("str_start_fb", b"\n  Starting Fastboot...\n"),
-            ("str_start_norm", b"\n  Starting System...\n"),
-        ]
-    else:
-        strings = [
-            ("str_hdr", b"Select Boot Mode:\n[VOLUME KEY: short=next.  HOLD: OK]\n\n"),
-            ("str_rec_sel", b" > [Recovery Mode]\n"),
-            ("str_rec_un", b"   [Recovery Mode]\n"),
-            ("str_fb_sel", b" > [Fastboot Mode]\n"),
-            ("str_fb_un", b"   [Fastboot Mode]\n"),
-            ("str_norm_sel", b" > [Normal Boot]\n"),
-            ("str_norm_un", b"   [Normal Boot]\n"),
-            ("str_start_rec", b"\n  Starting Recovery...\n"),
-            ("str_start_fb", b"\n  Starting Fastboot...\n"),
-            ("str_start_norm", b"\n  Starting System...\n"),
-        ]
+    strings = [
+        ("str_hdr", b"Select Boot Mode:\n[VOL+: Next  |  VOL-: OK]\n\n"),
+        ("str_rec_sel", b" >> [Recovery Mode] <<\n"),
+        ("str_rec_un", b"    [Recovery Mode]\n"),
+        ("str_fb_sel", b" >> [Fastboot Mode] <<\n"),
+        ("str_fb_un", b"    [Fastboot Mode]\n"),
+        ("str_norm_sel", b" >> [Normal Boot]   <<\n"),
+        ("str_norm_un", b"    [Normal Boot]\n"),
+        ("str_start_rec", b"\n  Starting Recovery...\n"),
+        ("str_start_fb", b"\n  Starting Fastboot...\n"),
+        ("str_start_norm", b"\n  Starting System...\n"),
+    ]
     for label, data in strings:
         b.align4()
         b.label(label)

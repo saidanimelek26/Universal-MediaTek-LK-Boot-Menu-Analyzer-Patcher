@@ -82,9 +82,6 @@ class Thumb2Builder:
     def lsls_imm(self, rd: int, rm: int, imm5: int) -> None:
         self.emit16(0x0000 | ((imm5 & 31) << 6) | (rm << 3) | rd)
 
-    def lsrs_imm(self, rd: int, rm: int, imm5: int) -> None:
-        self.emit16(0x0800 | ((imm5 & 31) << 6) | (rm << 3) | rd)
-
     def muls(self, rd: int, rm: int) -> None:
         self.emit16(0x4340 | (rm << 3) | rd)
 
@@ -98,12 +95,35 @@ class Thumb2Builder:
         self.emit16(0x4400 | ((rd & 8) << 4) | (rm << 3) | (rd & 7))
 
     def ldr_imm(self, rt: int, rn: int, off_bytes: int) -> None:
-        assert (off_bytes & 3) == 0 and 0 <= off_bytes <= 124
-        self.emit16(0x6800 | ((off_bytes >> 2) << 6) | (rn << 3) | rt)
+        if rt < 8 and rn < 8 and (off_bytes & 3) == 0 and 0 <= off_bytes <= 124:
+            self.emit16(0x6800 | ((off_bytes >> 2) << 6) | (rn << 3) | rt)
+        else:
+            assert 0 <= off_bytes <= 4095
+            self.emit32(0xF8D0 | (rn & 0xF), ((rt & 0xF) << 12) | (off_bytes & 0xFFF))
 
     def str_imm(self, rt: int, rn: int, off_bytes: int) -> None:
-        assert (off_bytes & 3) == 0 and 0 <= off_bytes <= 124
-        self.emit16(0x6000 | ((off_bytes >> 2) << 6) | (rn << 3) | rt)
+        if rt < 8 and rn < 8 and (off_bytes & 3) == 0 and 0 <= off_bytes <= 124:
+            self.emit16(0x6000 | ((off_bytes >> 2) << 6) | (rn << 3) | rt)
+        else:
+            assert 0 <= off_bytes <= 4095
+            self.emit32(0xF8C0 | (rn & 0xF), ((rt & 0xF) << 12) | (off_bytes & 0xFFF))
+
+    def lsrs_imm(self, rd: int, rm: int, imm5: int) -> None:
+        if rd < 8 and rm < 8:
+            self.emit16(0x0800 | ((imm5 & 31) << 6) | (rm << 3) | rd)
+        else:
+            imm3 = (imm5 >> 2) & 7
+            imm2 = imm5 & 3
+            self.emit32(0xEA4F, (imm3 << 12) | ((rd & 0xF) << 8) | (imm2 << 6) | 0x0010 | (rm & 0xF))
+
+    def sub_w_reg(self, rd: int, rn: int, rm: int) -> None:
+        self.emit32(0xEBA0 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
+
+    def and_w_reg(self, rd: int, rn: int, rm: int) -> None:
+        self.emit32(0xEA00 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
+
+    def orr_w_reg(self, rd: int, rn: int, rm: int) -> None:
+        self.emit32(0xEA40 | (rn & 0xF), ((rd & 0xF) << 8) | (rm & 0xF))
 
     def ldr_sp_imm(self, rt: int, off_bytes: int) -> None:
         assert (off_bytes & 3) == 0 and 0 <= off_bytes <= 1020 and 0 <= rt <= 7
@@ -143,10 +163,43 @@ class Thumb2Builder:
         imm8 = imm16 & 0xFF
         self.emit32(0xF240 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
 
+    def movt(self, rd: int, imm16: int) -> None:
+        imm4 = (imm16 >> 12) & 0xF
+        i = (imm16 >> 11) & 1
+        imm3 = (imm16 >> 8) & 7
+        imm8 = imm16 & 0xFF
+        self.emit32(0xF2C0 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
+
+    def str_post4(self, rt: int, rn: int) -> None:
+        self.emit32(0xF840 | (rn & 0xF), ((rt & 0xF) << 12) | 0x0B04)
+
+    def str_reg(self, rt: int, rn: int, rm: int) -> None:
+        self.emit16(0x5000 | (rm << 6) | (rn << 3) | rt)
+
+    def bic_imm(self, rd: int, rn: int, imm8: int) -> None:
+        self.emit32(0xF020 | (rn & 0xF), ((rd & 0xF) << 8) | (imm8 & 0xFF))
+
+    def orr_imm_sh(self, rd: int, rn: int, i: int, imm3: int, imm8: int) -> None:
+        self.emit32(0xF040 | (i << 10) | (rn & 0xF), (imm3 << 12) | ((rd & 0xF) << 8) | (imm8 & 0xFF))
+
+    def b_w_label(self, target_label: str) -> None:
+        self.fixups.append((len(self.buf), "bw", target_label, 0))
+        self.emit32(0xF000, 0x9000)
+
+    def udiv(self, rd: int, rn: int, rm: int) -> None:
+        self.emit32(0xFBB0 | (rn & 0xF), 0xF0F0 | ((rd & 0xF) << 8) | (rm & 0xF))
+
+    def mla(self, rd: int, rn: int, rm: int, ra: int) -> None:
+        self.emit32(0xFB00 | (rn & 0xF), ((ra & 0xF) << 12) | ((rd & 0xF) << 8) | (rm & 0xF))
+
+    def ldr_lit_u32(self, rd: int, value: int) -> None:
+        self.ldr_lit(rd, value)
+
     def bfi_dup16(self, rd: int) -> None:
         self.emit32(0xF360 | (rd & 0xF), 0x401F | ((rd & 0xF) << 8))
 
     def ldr_lit(self, rd: int, value: int) -> None:
+        assert 0 <= rd <= 7
         val32 = value & 0xFFFFFFFF
         lbl = self.lit_labels.get(val32)
         if lbl is None:
@@ -232,6 +285,24 @@ class Thumb2Builder:
                 if delta < -2048 or delta > 2046 or (delta & 1) != 0:
                     raise ValueError(f"B16 out of range: {delta}")
                 struct.pack_into("<H", self.buf, off, 0xE000 | ((delta >> 1) & 0x7FF))
+            elif kind == "bw":
+                delta = tgt_va - (ins_va + 4)
+                if delta < -16777216 or delta > 16777214 or (delta & 1) != 0:
+                    raise ValueError(f"BW out of range: {delta}")
+                s = (delta >> 24) & 1
+                i1 = (delta >> 23) & 1
+                i2 = (delta >> 22) & 1
+                j1 = (~(i1 ^ s)) & 1
+                j2 = (~(i2 ^ s)) & 1
+                imm10 = (delta >> 12) & 0x3FF
+                imm11 = (delta >> 1) & 0x7FF
+                struct.pack_into(
+                    "<HH",
+                    self.buf,
+                    off,
+                    0xF000 | (s << 10) | imm10,
+                    0x9000 | (j1 << 13) | (j2 << 11) | imm11,
+                )
             elif kind == "bcc":
                 delta = tgt_va - (ins_va + 4)
                 if delta < -256 or delta > 254 or (delta & 1) != 0:

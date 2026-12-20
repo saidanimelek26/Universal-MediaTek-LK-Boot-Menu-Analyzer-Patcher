@@ -181,11 +181,23 @@ def generate_kconfig(
         "CONFIG_DISP_INIT_FUNC": _hex(_role_addr("mt_disp_init")),
         "CONFIG_DISP_POWER_FUNC": _hex(ui_prim.mt_disp_power_addr or _role_addr("mt_disp_power_update")),
         "CONFIG_DISP_VIDEO_PRINTF": _hex(video_printf_addr),
-        "CONFIG_DISP_PIXEL_FORMAT": ui_prim.pixel_format,
-        "CONFIG_DISP_PGD_PTR": _hex(ui_prim.pgd_ptr_var),
-        "CONFIG_DISP_FGX_ADDR": _hex(ui_prim.fgx_var),
-        "CONFIG_DISP_BGX_ADDR": _hex(ui_prim.bgx_var),
-        "CONFIG_DISP_EORX_ADDR": _hex(ui_prim.eorx_var),
+        "CONFIG_DISP_PIXEL_FORMAT": (
+            modern_prim.pixel_format
+            if (modern_prim is not None and modern_prim.pixel_format != "UNKNOWN")
+            else ui_prim.pixel_format
+        ),
+        "CONFIG_DISP_PGD_PTR": _hex(
+            modern_prim.pgd_ptr_var if (modern_prim is not None and modern_prim.pgd_ptr_var) else ui_prim.pgd_ptr_var
+        ),
+        "CONFIG_DISP_FGX_ADDR": _hex(
+            modern_prim.fgx_var if (modern_prim is not None and modern_prim.fgx_var) else ui_prim.fgx_var
+        ),
+        "CONFIG_DISP_BGX_ADDR": _hex(
+            modern_prim.bgx_var if (modern_prim is not None and modern_prim.bgx_var) else ui_prim.bgx_var
+        ),
+        "CONFIG_DISP_EORX_ADDR": _hex(
+            modern_prim.eorx_var if (modern_prim is not None and modern_prim.eorx_var) else ui_prim.eorx_var
+        ),
         "CONFIG_INPUT_KPD_INIT": _hex(_role_addr("kpd_init")),
         "CONFIG_INPUT_KEY_READ": _hex(key_read_addr),
         "CONFIG_INPUT_POWER_KEY": _hex(_role_addr("key_detect")),
@@ -195,6 +207,8 @@ def generate_kconfig(
         "CONFIG_POWER_CHARGER_DETECT": _hex(_role_addr("charger_detect")),
         "CONFIG_POWER_CHARGER_HW_CTRL": _hex(_role_addr("charger_hw_control")),
         "CONFIG_POWER_CHARGING_UI": _hex(_role_addr("charging_display_ui")),
+        "CONFIG_POWER_WDT_DISABLE": _hex(modern_prim.wdt_disable_addr if modern_prim is not None else None),
+        "CONFIG_POWER_WDT_RESTART": _hex(modern_prim.wdt_restart_addr if modern_prim is not None else None),
         "CONFIG_PATCH_MODE": effective_mode,
         "CONFIG_PATCH_UI_THEME": ui_theme,
         "CONFIG_PATCH_AUTO_BOOT_MENU": auto_boot_menu,
@@ -321,6 +335,8 @@ def format_kconfig(cfg: Dict[str, Any]) -> str:
             ("CONFIG_POWER_CHARGER_DETECT", True),
             ("CONFIG_POWER_CHARGER_HW_CTRL", True),
             ("CONFIG_POWER_CHARGING_UI", True),
+            ("CONFIG_POWER_WDT_DISABLE", True),
+            ("CONFIG_POWER_WDT_RESTART", True),
         ],
         [
             ("CONFIG_PATCH_MODE", False),
