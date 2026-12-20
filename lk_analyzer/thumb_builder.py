@@ -105,6 +105,22 @@ class Thumb2Builder:
         assert (off_bytes & 3) == 0 and 0 <= off_bytes <= 124
         self.emit16(0x6000 | ((off_bytes >> 2) << 6) | (rn << 3) | rt)
 
+    def ldr_sp_imm(self, rt: int, off_bytes: int) -> None:
+        assert (off_bytes & 3) == 0 and 0 <= off_bytes <= 1020 and 0 <= rt <= 7
+        self.emit16(0x9800 | (rt << 8) | (off_bytes >> 2))
+
+    def str_sp_imm(self, rt: int, off_bytes: int) -> None:
+        assert (off_bytes & 3) == 0 and 0 <= off_bytes <= 1020 and 0 <= rt <= 7
+        self.emit16(0x9000 | (rt << 8) | (off_bytes >> 2))
+
+    def sub_sp_imm(self, imm: int) -> None:
+        assert (imm & 3) == 0 and 0 <= imm <= 508
+        self.emit16(0xB080 | (imm >> 2))
+
+    def add_sp_imm(self, imm: int) -> None:
+        assert (imm & 3) == 0 and 0 <= imm <= 508
+        self.emit16(0xB000 | (imm >> 2))
+
     def ldrh_reg(self, rt: int, rn: int, rm: int) -> None:
         self.emit16(0x5A00 | (rm << 6) | (rn << 3) | rt)
 

@@ -158,6 +158,8 @@ def _plan_modern_text_boot_menu(
     session: AnalysisSession,
     cand: Any,
     charging_warnings: List[str],
+    patch_mode: str = "minimal",
+    ui_theme: str = "neon",
 ) -> IntegrationPlan:
     report = session.report
     missing: List[str] = []
@@ -205,7 +207,12 @@ def _plan_modern_text_boot_menu(
     payload = b""
     for cave in donors:
         try:
-            candidate_payload = build_modern_text_menu_payload(prim, cave.address)
+            candidate_payload = build_modern_text_menu_payload(
+                prim,
+                cave.address,
+                patch_mode=patch_mode,
+                theme_name=ui_theme,
+            )
         except Exception:
             continue
         if len(candidate_payload) <= cave.size:
@@ -298,6 +305,10 @@ def _plan_modern_text_boot_menu(
         f"a referenced data table. The donor region contains legacy unlock/lock UI helper routines, so those fastboot "
         f"confirmation commands are not available in this patched build; core fastboot commands remain intact."
     )
+    safety_notes.append(
+        f"The menu loop calls the discovered watchdog restart routine 0x{prim.wdt_restart_addr:08x} on every poll and "
+        f"key-wait iteration so the hardware watchdog cannot reset the device while the menu is displayed."
+    )
 
     return IntegrationPlan(
         ready=(len(missing) == 0),
@@ -317,7 +328,11 @@ def _plan_modern_text_boot_menu(
     )
 
 
-def plan_boot_menu_integration(session: AnalysisSession) -> IntegrationPlan:
+def plan_boot_menu_integration(
+    session: AnalysisSession,
+    patch_mode: str = "minimal",
+    ui_theme: str = "neon",
+) -> IntegrationPlan:
     report = session.report
     recon = report.boot_flow_reconstruction
     missing: List[str] = []
@@ -368,7 +383,13 @@ def plan_boot_menu_integration(session: AnalysisSession) -> IntegrationPlan:
     )
 
     if gate_cand is None and modern_cand is not None:
-        return _plan_modern_text_boot_menu(session, modern_cand, list(chg_warnings))
+        return _plan_modern_text_boot_menu(
+            session,
+            modern_cand,
+            list(chg_warnings),
+            patch_mode=patch_mode,
+            ui_theme=ui_theme,
+        )
 
     if gate_cand is None:
         missing.append(

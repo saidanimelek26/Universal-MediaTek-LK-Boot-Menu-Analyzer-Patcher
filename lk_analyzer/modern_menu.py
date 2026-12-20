@@ -16,6 +16,7 @@ from .models import (
     RegionKind,
 )
 from .regions import AddressSpace
+from .themes import VIVID_THEMES
 from .thumb_builder import Thumb2Builder
 
 _BRANCH_TARGET_RE = re.compile(r"#(0x[0-9a-fA-F]+|\d+)$")
@@ -71,10 +72,12 @@ class ModernTextMenuPrimitives:
     video_clear_addr: Optional[int] = None
     video_set_cursor_addr: Optional[int] = None
     backlight_on_addr: Optional[int] = None
+    wdt_restart_addr: Optional[int] = None
     key_detect_addr: Optional[int] = None
     key_struct_addr: Optional[int] = None
     key_up_offset: Optional[int] = None
     key_down_offset: Optional[int] = None
+    key_power_offset: Optional[int] = None
     g_boot_mode_addr: Optional[int] = None
     fastboot_value: int = 0x63
     recovery_value: int = 2
@@ -97,10 +100,12 @@ class ModernTextMenuPrimitives:
             "video_clear": _h(self.video_clear_addr),
             "video_set_cursor": _h(self.video_set_cursor_addr),
             "backlight_on": _h(self.backlight_on_addr),
+            "wdt_restart": _h(self.wdt_restart_addr),
             "key_detect": _h(self.key_detect_addr),
             "key_struct": _h(self.key_struct_addr),
             "key_up_offset": self.key_up_offset,
             "key_down_offset": self.key_down_offset,
+            "key_power_offset": self.key_power_offset,
             "g_boot_mode": _h(self.g_boot_mode_addr),
             "mode_values": {
                 "normal": self.normal_value,
@@ -936,14 +941,64 @@ def _find_key_struct_and_offsets(
             if t.mnemonic.startswith("b"):
                 break
 
-    key_down: Optional[int] = None
-    others = [o for o in offsets if o != key_up]
+    boot_key_offset = key_up
+    nav_key_offset: Optional[int] = None
+    others = [o for o in offsets if o != boot_key_offset]
     if others:
-        others.sort(key=lambda o: (abs(o - key_up), o))
-        key_down = others[0]
+        others.sort(key=lambda o: (abs(o - boot_key_offset), o))
+        nav_key_offset = others[0]
     else:
-        key_down = key_up + 4
-    return key_struct, key_up, key_down
+        nav_key_offset = boot_key_offset + 4
+    return key_struct, nav_key_offset, boot_key_offset
+
+
+def _find_key_power_offset(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    key_detect_va: Optional[int],
+    key_struct_addr: Optional[int],
+) -> Optional[int]:
+    if key_detect_va is None or key_struct_addr is None or key_detect_va not in report.functions:
+        return None
+    ops, _snapshots = analyze_function_dataflow(key_detect_va, report, addr_space, disasm)
+    reads = [
+        (e.ins_addr, e.offset)
+        for e in ops
+        if e.kind == "read" and e.base_value == key_struct_addr and 0 < e.offset < 0x100
+    ]
+    if not reads:
+        return None
+    reads.sort()
+    return reads[0][1]
+
+
+def _find_wdt_restart_function(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Optional[int]:
+    matches: List[int] = []
+    for va, fn in report.functions.items():
+        if fn.size <= 0 or fn.size > 64:
+            continue
+        if fn.isa != InstructionSet.THUMB:
+            continue
+        insns = decode_cfg_function(va, report, addr_space, disasm)
+        if not insns:
+            continue
+        has_magic = False
+        has_store = False
+        for ins in insns:
+            if ins.mnemonic in ("movw", "mov") and "#0x1971" in ins.op_str.lower():
+                has_magic = True
+            if ins.mnemonic.startswith("str"):
+                has_store = True
+        if has_magic and has_store:
+            matches.append(va)
+    if len(matches) == 1:
+        return matches[0]
+    return matches[0] if matches else None
 
 
 def discover_modern_text_menu_primitives(
@@ -1004,6 +1059,9 @@ def discover_modern_text_menu_primitives(
         prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
 
     prim.backlight_on_addr = _find_backlight_on(report)
+    prim.wdt_restart_addr = _find_wdt_restart_function(report, addr_space, disasm)
+    if prim.wdt_restart_addr is None:
+        prim.errors.append("Watchdog restart/pet routine not verified.")
 
     key_detect_va = role_map["key_detect"].address if "key_detect" in role_map else None
     if key_detect_va is None:
@@ -1021,7 +1079,10 @@ def discover_modern_text_menu_primitives(
         prim.key_struct_addr = key_struct
         prim.key_up_offset = key_up
         prim.key_down_offset = key_down
-        if key_struct is None or key_up is None or key_down is None:
+        prim.key_power_offset = _find_key_power_offset(
+            report, addr_space, disasm, key_detect_va, key_struct
+        )
+        if key_struct is None or key_up is None or key_down is None or prim.key_power_offset is None:
             prim.errors.append("Volume key map offsets/pointer could not be resolved.")
 
     prim.supported = len(prim.errors) == 0
@@ -1033,6 +1094,11 @@ def discover_modern_text_menu_primitives(
         prim.notes.append(
             f"Menu writes g_boot_mode at 0x{(prim.g_boot_mode_addr or 0):08x}: "
             f"Recovery={prim.recovery_value}, Fastboot=0x{prim.fastboot_value:x}, Normal={prim.normal_value}."
+        )
+        prim.notes.append(
+            f"Menu controls use edge-triggered key polling: select key offset 0x{prim.key_up_offset:x} "
+            f"(plus power-key fallback offset 0x{prim.key_power_offset:x}), confirm key offset "
+            f"0x{prim.key_down_offset:x} (recovery/Volume Down key)."
         )
     return prim
 
@@ -1240,17 +1306,24 @@ def find_modern_code_donors(
     return donors
 
 
-def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int) -> bytes:
+def build_modern_text_menu_payload(
+    prim: ModernTextMenuPrimitives,
+    base_va: int,
+    patch_mode: str = "minimal",
+    theme_name: str = "neon",
+) -> bytes:
     if not prim.supported:
         raise ValueError("Modern text menu primitives are not ready.")
     for required in (
         prim.video_printf_addr,
         prim.video_clear_addr,
         prim.video_set_cursor_addr,
+        prim.wdt_restart_addr,
         prim.key_detect_addr,
         prim.key_struct_addr,
         prim.key_up_offset,
         prim.key_down_offset,
+        prim.key_power_offset,
         prim.g_boot_mode_addr,
     ):
         if required is None:
@@ -1261,11 +1334,25 @@ def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int)
     b.ldr_lit(2, prim.g_boot_mode_addr)
     b.ldr_imm(3, 2, 0)
     b.cmp_imm(3, 0)
-    b.bcc_label(1, "ret_raw")
+    b.bcc_label(0, "menu_start")
+    b.pop16(0xF7, pc=True)
+    b.label("menu_start")
     b.ldr_lit(4, prim.key_struct_addr)
     b.movs_imm(5, 0)
+    b.sub_sp_imm(16)
+
+    b.ldrh_imm(0, 4, prim.key_up_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.str_sp_imm(0, 0)
+    b.ldrh_imm(0, 4, prim.key_power_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.str_sp_imm(0, 4)
+    b.ldrh_imm(0, 4, prim.key_down_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.str_sp_imm(0, 8)
 
     b.label("draw")
+    b.bl_abs(prim.wdt_restart_addr)
     b.bl_abs(prim.video_clear_addr)
     b.movs_imm(0, 0)
     b.movs_imm(1, 0)
@@ -1302,34 +1389,70 @@ def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int)
     b.bl_abs(prim.video_printf_addr)
 
     b.label("poll")
-    b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    b.bcc_label(1, "on_up")
+    b.bl_abs(prim.wdt_restart_addr)
+
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
+    b.ldr_sp_imm(1, 8)
+    b.cmp_reg(0, 1)
+    b.bcc_label(0, "chk_up")
+    b.str_sp_imm(0, 8)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "on_down")
-    b.b_label("poll")
+    b.bcc_label(0, "chk_up")
+    b.b_label("do_confirm")
 
-    b.label("on_up")
-    b.label("wait_up")
+    b.label("chk_up")
     b.ldrh_imm(0, 4, prim.key_up_offset)
     b.bl_abs(prim.key_detect_addr)
+    b.ldr_sp_imm(1, 0)
+    b.cmp_reg(0, 1)
+    b.bcc_label(0, "chk_power")
+    b.str_sp_imm(0, 0)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "wait_up")
+    b.bcc_label(0, "chk_power")
+    b.b_label("do_nav")
+
+    b.label("chk_power")
+    b.ldrh_imm(0, 4, prim.key_power_offset)
+    b.bl_abs(prim.key_detect_addr)
+    b.ldr_sp_imm(1, 4)
+    b.cmp_reg(0, 1)
+    b.bcc_label(0, "poll")
+    b.str_sp_imm(0, 4)
+    b.cmp_imm(0, 0)
+    b.bcc_label(0, "poll")
+
+    b.label("do_nav")
     b.adds_imm(5, 1)
     b.cmp_imm(5, 3)
     b.bcc_label(1, "draw")
     b.movs_imm(5, 0)
     b.b_label("draw")
 
-    b.label("on_down")
-    b.label("wait_down")
-    b.ldrh_imm(0, 4, prim.key_down_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    b.bcc_label(1, "wait_down")
+    b.label("do_confirm")
+    b.cmp_imm(5, 0)
+    b.bcc_label(0, "msg_rec")
+    b.cmp_imm(5, 1)
+    b.bcc_label(0, "msg_fb")
+    b.ldr_label(6, "str_start_norm")
+    b.b_label("print_start")
+
+    b.label("msg_rec")
+    b.ldr_label(6, "str_start_rec")
+    b.b_label("print_start")
+
+    b.label("msg_fb")
+    b.ldr_label(6, "str_start_fb")
+
+    b.label("print_start")
+    b.bl_abs(prim.wdt_restart_addr)
+    b.bl_abs(prim.video_clear_addr)
+    b.movs_imm(0, 0)
+    b.movs_imm(1, 0)
+    b.bl_abs(prim.video_set_cursor_addr)
+    b.mov_reg(0, 6)
+    b.bl_abs(prim.video_printf_addr)
+
     b.cmp_imm(5, 0)
     b.bcc_label(0, "set_rec")
     b.cmp_imm(5, 1)
@@ -1347,20 +1470,44 @@ def build_modern_text_menu_payload(prim: ModernTextMenuPrimitives, base_va: int)
     b.label("write_mode")
     b.ldr_lit(2, prim.g_boot_mode_addr)
     b.str_imm(3, 2, 0)
+    b.add_sp_imm(16)
 
     b.label("ret_raw")
     b.pop16(0xF7, pc=True)
 
     b.align4()
-    strings = [
-        ("str_hdr", b"Select Boot Mode:\n[VOLUME_UP to select.  VOLUME_DOWN is OK.]\n\n"),
-        ("str_rec_sel", b" > [Recovery Mode]\n"),
-        ("str_rec_un", b"   [Recovery Mode]\n"),
-        ("str_fb_sel", b" > [Fastboot Mode]\n"),
-        ("str_fb_un", b"   [Fastboot Mode]\n"),
-        ("str_norm_sel", b" > [Normal Boot]\n"),
-        ("str_norm_un", b"   [Normal Boot]\n"),
-    ]
+    vivid = str(patch_mode).lower() == "vivid-ui"
+    chosen_theme = str(theme_name).lower()
+    if vivid and chosen_theme not in VIVID_THEMES:
+        chosen_theme = "neon"
+    if vivid:
+        theme_label = chosen_theme.upper()
+        hdr_text = f"[ {theme_label} VIVID BOOT MENU ]\n[VOL_UP/POWER: SELECT  VOL_DOWN: OK]\n\n"
+        strings = [
+            ("str_hdr", hdr_text.encode("ascii")),
+            ("str_rec_sel", b" >> [Recovery Mode]\n"),
+            ("str_rec_un", b"    [Recovery Mode]\n"),
+            ("str_fb_sel", b" >> [Fastboot Mode]\n"),
+            ("str_fb_un", b"    [Fastboot Mode]\n"),
+            ("str_norm_sel", b" >> [Normal Boot]\n"),
+            ("str_norm_un", b"    [Normal Boot]\n"),
+            ("str_start_rec", b"\n  Starting Recovery...\n"),
+            ("str_start_fb", b"\n  Starting Fastboot...\n"),
+            ("str_start_norm", b"\n  Starting System...\n"),
+        ]
+    else:
+        strings = [
+            ("str_hdr", b"Select Boot Mode:\n[VOL_UP/PWR: select.  VOL_DOWN is OK.]\n\n"),
+            ("str_rec_sel", b" > [Recovery Mode]\n"),
+            ("str_rec_un", b"   [Recovery Mode]\n"),
+            ("str_fb_sel", b" > [Fastboot Mode]\n"),
+            ("str_fb_un", b"   [Fastboot Mode]\n"),
+            ("str_norm_sel", b" > [Normal Boot]\n"),
+            ("str_norm_un", b"   [Normal Boot]\n"),
+            ("str_start_rec", b"\n  Starting Recovery...\n"),
+            ("str_start_fb", b"\n  Starting Fastboot...\n"),
+            ("str_start_norm", b"\n  Starting System...\n"),
+        ]
     for label, data in strings:
         b.align4()
         b.label(label)

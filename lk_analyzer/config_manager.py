@@ -112,7 +112,7 @@ def generate_kconfig(
         device_identity = detect_device_identity(r, device_name)
 
     if plan is None:
-        plan = plan_boot_menu_integration(session)
+        plan = plan_boot_menu_integration(session, patch_mode=patch_mode, ui_theme=ui_theme)
 
     ui_prim = discover_ui_primitives(session)
     modern_prim = None
@@ -139,8 +139,9 @@ def generate_kconfig(
         else _role_addr("boot_linux_from_storage")
     )
 
+    modern_profile = plan is not None and plan.strategy == "MODERN_TEXT_BOOT_MENU"
     effective_mode = patch_mode
-    if patch_mode == "vivid-ui" and not ui_prim.ready:
+    if patch_mode == "vivid-ui" and not ui_prim.ready and not modern_profile:
         effective_mode = "minimal"
 
     cfg: Dict[str, Any] = {
@@ -222,6 +223,37 @@ def generate_kconfig(
             }
         )
     return cfg
+
+
+def apply_plan_to_config(cfg: Dict[str, Any], plan: IntegrationPlan) -> None:
+    cfg["CONFIG_PATCH_STRATEGY"] = plan.strategy
+    cfg["CONFIG_PATCH_INTEGRATION_ADDR"] = _hex(plan.integration_address)
+    cfg["CONFIG_PATCH_FILE_OFFSET"] = (
+        f"0x{plan.integration_file_offset:x}" if plan.integration_file_offset is not None else None
+    )
+    cfg["CONFIG_PATCH_ISA"] = plan.integration_isa.value if plan.integration_isa else None
+    cfg["CONFIG_PATCH_BRANCH_TARGET"] = _hex(plan.branch_target_address)
+    cfg["CONFIG_PATCH_ORIGINAL_BYTES"] = plan.original_bytes_hex
+    cfg["CONFIG_PATCH_REPLACEMENT_BYTES"] = plan.replacement_bytes_hex
+    cfg["CONFIG_PATCH_READY"] = bool(plan.ready)
+    if plan.extra_patches:
+        extra = plan.extra_patches[0]
+        cfg.update(
+            {
+                "CONFIG_PATCH_EXTRA_ADDR": extra.get("address"),
+                "CONFIG_PATCH_EXTRA_FILE_OFFSET": (
+                    f"0x{int(extra['file_offset']):x}" if extra.get("file_offset") is not None else None
+                ),
+                "CONFIG_PATCH_EXTRA_SIZE": extra.get("size"),
+                "CONFIG_PATCH_EXTRA_ORIGINAL_SHA256": extra.get("original_sha256"),
+                "CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES": extra.get("replacement_bytes_hex"),
+                "CONFIG_PATCH_EXTRA_REPLACEMENT_SHA256": extra.get("replacement_sha256"),
+            }
+        )
+    else:
+        for key in list(cfg):
+            if key.startswith("CONFIG_PATCH_EXTRA_"):
+                cfg.pop(key, None)
 
 
 def format_kconfig(cfg: Dict[str, Any]) -> str:
@@ -509,7 +541,11 @@ def validate_kconfig_against_binary(
             f"Invalid CONFIG_PATCH_UI_THEME '{ui_theme}' (available: {', '.join(sorted(VIVID_THEMES))})."
         )
 
-    if not auto_menu and patch_mode == "vivid-ui":
+    if (
+        not auto_menu
+        and patch_mode == "vivid-ui"
+        and str(cfg.get("CONFIG_PATCH_STRATEGY", "")) != "MODERN_TEXT_BOOT_MENU"
+    ):
         res.valid = len(res.errors) == 0
         return res
 

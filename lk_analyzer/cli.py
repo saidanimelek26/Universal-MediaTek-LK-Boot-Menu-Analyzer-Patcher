@@ -7,6 +7,7 @@ from typing import List, Optional
 
 from . import __version__
 from .config_manager import (
+    apply_plan_to_config,
     generate_kconfig,
     load_kconfig,
     save_kconfig,
@@ -212,10 +213,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print("  [2/5] BOOTFLOW  unavailable")
 
-    plan = plan_boot_menu_integration(session)
-
     save_target: Optional[str] = args.save_config
     if args.config:
+        plan = plan_boot_menu_integration(session)
         cfg = load_kconfig(args.config)
         cfg_path = str(Path(args.config).resolve())
         if args.mode is not None:
@@ -224,9 +224,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg["CONFIG_PATCH_UI_THEME"] = args.theme
         if args.no_auto_menu:
             cfg["CONFIG_PATCH_AUTO_BOOT_MENU"] = False
+        if str(cfg.get("CONFIG_PATCH_STRATEGY", "")) == "MODERN_TEXT_BOOT_MENU":
+            cfg_mode = str(cfg.get("CONFIG_PATCH_MODE", "vivid-ui")).lower()
+            cfg_theme = str(cfg.get("CONFIG_PATCH_UI_THEME", "neon")).lower()
+            plan = plan_boot_menu_integration(session, patch_mode=cfg_mode, ui_theme=cfg_theme)
+            apply_plan_to_config(cfg, plan)
     else:
         desired_mode = args.mode or "vivid-ui"
         desired_theme = args.theme or "neon"
+        plan = plan_boot_menu_integration(session, patch_mode=desired_mode, ui_theme=desired_theme)
         cfg = generate_kconfig(
             session=session,
             plan=plan,
@@ -293,7 +299,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     action_lbl = "DRY-RUN" if args.dry_run else "PATCH"
     print(f"  [4/5] {action_lbl:<9} mode={patch_mode} | theme={theme_name} | auto_menu={auto_menu}")
 
-    if patch_mode == "vivid-ui":
+    strategy = str(cfg.get("CONFIG_PATCH_STRATEGY", ""))
+    legacy_vivid = patch_mode == "vivid-ui" and strategy != "MODERN_TEXT_BOOT_MENU"
+    if legacy_vivid:
         ui_res = apply_vivid_ui_patch(
             session=session,
             theme_name=theme_name,
