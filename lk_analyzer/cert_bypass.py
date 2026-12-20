@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 CERT_BYPASS_CHOICES: Tuple[str, ...] = ("auto", "override", "wrap", "off")
 CERT_BYPASS_ACTIVE_MODES: Tuple[str, ...] = ("override", "wrap")
@@ -214,6 +214,28 @@ def parse_cert2(raw: bytes) -> Cert2Certificate:
         header_oid_tlv=raw[header_oid_node.start : header_oid_node.end],
         image_oid_tlv=raw[image_oid_node.start : image_oid_node.end],
     )
+
+
+def extract_existing_cert2(raw: bytes) -> Optional[Cert2Certificate]:
+    raw = bytes(raw)
+    if not raw:
+        return None
+    try:
+        node = _der_read_tlv(raw, 0, len(raw))
+    except CertBypassError:
+        return None
+    if node.first_tag == 0x03:
+        try:
+            inner = _der_bitstring_octets(raw, node)
+            return parse_cert2(inner)
+        except CertBypassError:
+            return None
+    if node.first_tag == 0xA0:
+        try:
+            return parse_cert2(raw[node.end :])
+        except CertBypassError:
+            return None
+    return None
 
 
 def build_cert2_bypass(
@@ -889,6 +911,7 @@ def try_apply_cert_bypass(
 
     any_cert2 = False
     pending: List[Tuple[MtklkPartition, MtklkCertPartition, Cert2Certificate, bytes, bytes]] = []
+    pre_bypassed: Set[str] = set()
     failures: List[str] = []
 
     for part in image.partitions:
@@ -911,29 +934,47 @@ def try_apply_cert_bypass(
         entry.original_cert2_size = len(cert2.data)
         entry.new_cert2_size = len(cert2.data)
 
+        cert: Optional[Cert2Certificate] = None
+        matched = False
+        existing_bypass = False
         try:
             cert = parse_cert2(cert2.data)
+            matched = cert.matches(header_hash, image_hash)
         except CertBypassError as exc:
-            entry.status = "unparseable_cert2"
-            entry.note = f"cert2 could not be parsed as DER certificate: {exc}"
-            is_target = target is not None and part is target
-            if is_target or target is None:
-                failures.append(f"partition {part.name!r}: {entry.note}")
+            underlying = extract_existing_cert2(cert2.data)
+            if underlying is not None:
+                cert = underlying
+                existing_bypass = True
+                try:
+                    matched = build_cert2_bypass(cert, header_hash, image_hash, "wrap") == bytes(cert2.data)
+                except CertBypassError:
+                    matched = False
             else:
-                res.warnings.append(f"partition {part.name!r}: {entry.note} (skipped)")
-            res.entries.append(entry)
-            continue
+                entry.status = "unparseable_cert2"
+                entry.note = f"cert2 could not be parsed as DER certificate: {exc}"
+                is_target = target is not None and part is target
+                if is_target or target is None:
+                    failures.append(f"partition {part.name!r}: {entry.note}")
+                else:
+                    res.warnings.append(f"partition {part.name!r}: {entry.note} (skipped)")
+                res.entries.append(entry)
+                continue
 
         entry.embedded_header_hash = cert.header_hash.hex()
         entry.embedded_image_hash = cert.image_hash.hex()
-        matched = cert.matches(header_hash, image_hash)
         entry.hash_matched_before = matched
         if matched:
             entry.status = "already_matching"
-            entry.note = "cert2 digests already match this partition; left untouched"
+            if existing_bypass:
+                entry.mode = "wrap"
+                entry.note = "cert2 already carries a matching bypass block; left untouched"
+            else:
+                entry.note = "cert2 digests already match this partition; left untouched"
             res.entries.append(entry)
             continue
 
+        if existing_bypass:
+            pre_bypassed.add(part.name)
         pending.append((part, cert2, cert, header_hash, image_hash))
         entry.status = "pending"
         res.entries.append(entry)
@@ -957,13 +998,16 @@ def try_apply_cert_bypass(
         return raw, res
 
     entry_by_partition = {e.partition: e for e in res.entries}
-    built: List[Tuple[MtklkPartition, MtklkCertPartition, bytes, bytes, bytes, str]] = []
+    built: List[Tuple[MtklkPartition, MtklkCertPartition, bytes, bytes, bytes, str, str]] = []
+    part_modes: Dict[str, str] = {}
+    genuine_cert_raw: Dict[str, bytes] = {}
     for part, cert2, cert, header_hash, image_hash in pending:
         entry = entry_by_partition.get(part.name)
+        mode_for_part = "wrap" if part.name in pre_bypassed else effective
         try:
-            new_cert2 = build_cert2_bypass(cert, header_hash, image_hash, effective)
+            new_cert2 = build_cert2_bypass(cert, header_hash, image_hash, mode_for_part)
             ok, detail = verify_cert2_bypass_structure(
-                cert2.data, new_cert2, header_hash, image_hash, effective
+                cert.raw, new_cert2, header_hash, image_hash, mode_for_part
             )
         except CertBypassError as exc:
             ok, detail, new_cert2 = False, str(exc), b""
@@ -978,7 +1022,9 @@ def try_apply_cert_bypass(
                 entry.status = "failed"
                 entry.note = detail
             continue
-        built.append((part, cert2, new_cert2, header_hash, image_hash, detail))
+        built.append((part, cert2, new_cert2, header_hash, image_hash, detail, mode_for_part))
+        part_modes[part.name] = mode_for_part
+        genuine_cert_raw[part.name] = bytes(cert.raw)
 
     if failures:
         res.status = "error"
@@ -990,15 +1036,27 @@ def try_apply_cert_bypass(
         res.errors.append("no cert2 bypass payload could be constructed")
         return raw, res
 
+    used_modes = set(part_modes.values())
+    if used_modes == {"wrap"} and effective != "wrap":
+        res.effective_mode = "wrap"
+        effective = "wrap"
+        res.notes.append(
+            "existing wrap-signed cert2 detected; re-signed with wrap to preserve the verified certificate chain"
+        )
+    if pre_bypassed:
+        res.notes.append(
+            "existing cert2 bypass block detected and re-signed on: " + ", ".join(sorted(pre_bypassed))
+        )
+
     expected_payloads = {p.name: bytes(p.data) for p in image.partitions}
     original_cert2_data = {p.name: bytes(p.cert2.data) for p in image.partitions if p.cert2 is not None}
 
-    for part, cert2, new_cert2, header_hash, image_hash, detail in built:
+    for part, cert2, new_cert2, header_hash, image_hash, detail, mode_for_part in built:
         cert2.data = new_cert2
         entry = entry_by_partition.get(part.name)
         if entry is not None:
             entry.status = "bypassed"
-            entry.mode = effective
+            entry.mode = mode_for_part
             entry.new_cert2_size = len(new_cert2)
             entry.structure_verified = True
             entry.note = detail
@@ -1048,7 +1106,11 @@ def try_apply_cert_bypass(
                 continue
             hh, ih = np.compute_hashes()
             ok, detail = verify_cert2_bypass_structure(
-                original_cert2_data[name], np.cert2.data, hh, ih, effective
+                genuine_cert_raw.get(name, original_cert2_data[name]),
+                np.cert2.data,
+                hh,
+                ih,
+                part_modes.get(name, effective),
             )
             if not ok:
                 verify_errors.append(f"partition {name!r}: {detail}")
@@ -1109,6 +1171,8 @@ def summarize_certificates(raw: bytes) -> str:
             state = "cert2 matches"
         elif status is False:
             state = "cert2 MISMATCH"
+        elif extract_existing_cert2(part.cert2.data) is not None:
+            state = "cert2 already re-signed (bypass present)"
         else:
             state = "cert2 unparseable"
         parts.append(f"{part.name}: {state} ({len(part.cert2.data)} B)")

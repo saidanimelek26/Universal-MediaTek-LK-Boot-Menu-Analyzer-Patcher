@@ -86,6 +86,7 @@ class ModernTextMenuPrimitives:
     pixel_format: str = "UNKNOWN"
     bpp: int = 0
     cursor_is_pixel_xy: bool = False
+    text_font_scale: int = 2
     key_detect_addr: Optional[int] = None
     key_struct_addr: Optional[int] = None
     key_up_offset: Optional[int] = None
@@ -130,6 +131,7 @@ class ModernTextMenuPrimitives:
             "pixel_format": self.pixel_format,
             "bpp": self.bpp,
             "cursor_is_pixel_xy": self.cursor_is_pixel_xy,
+            "text_font_scale": self.text_font_scale,
             "pgd_ptr": _h(self.pgd_ptr_var),
             "fgx": _h(self.fgx_var),
             "bgx": _h(self.bgx_var),
@@ -882,9 +884,21 @@ def _discover_video_text_primitives_fallback(
 
     wrappers: List[Tuple[int, int]] = []
     for va, fn in report.functions.items():
-        if fn.isa != InstructionSet.THUMB or not (24 <= fn.size <= 100):
+        if fn.isa != InstructionSet.THUMB:
             continue
-        insns = _linear_thumb_insns(addr_space, disasm, va, fn.size)
+        total_size = 0
+        if 24 <= fn.size <= 100:
+            total_size = fn.size
+        elif 0 < fn.size < 24:
+            cont = report.functions.get(va + fn.size)
+            if cont is None or cont.isa != InstructionSet.THUMB:
+                continue
+            if not (24 <= fn.size + cont.size <= 100):
+                continue
+            total_size = fn.size + cont.size
+        else:
+            continue
+        insns = _linear_thumb_insns(addr_space, disasm, va, total_size)
         if not insns:
             continue
         if not any(i.mnemonic == "push" and "r0, r1, r2, r3" in i.op_str for i in insns):
@@ -1625,6 +1639,269 @@ def _discover_cfb_console_32bit_globals(
     return pgd_ptr_var, fgx_var, bgx_var, eorx_var, mt_disp_update_addr, pixel_format, bpp
 
 
+def _discover_text_font_scale(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    printf_addr: Optional[int],
+) -> int:
+    if printf_addr is None or printf_addr not in report.functions:
+        return 2
+    fn = report.functions[printf_addr]
+    scan_len = max(fn.size if fn.size >= 24 else 64, 64)
+    insns = _linear_thumb_insns(addr_space, disasm, printf_addr, scan_len)
+    last_imm: Optional[int] = None
+    for ins in insns:
+        mn = ins.mnemonic
+        op = ins.op_str.strip()
+        if mn in ("movs", "mov", "mov.w") and op.startswith("r0,"):
+            m = re.match(r"^r0,\s*#(0x[0-9a-fA-F]+|\d+)$", op)
+            last_imm = int(m.group(1), 0) if m else None
+            continue
+        if mn in ("bl", "blx"):
+            if last_imm is not None and 1 <= last_imm <= 4:
+                return last_imm
+            last_imm = None
+            continue
+        if mn.startswith(("ldr", "pop", "add", "sub", "and", "orr", "eor", "lsl", "lsr", "asr", "mul")) and op.startswith("r0,"):
+            last_imm = None
+    return 2
+
+
+def _prompt_mode_value(
+    text: str,
+    fastboot_value: int,
+    recovery_value: int,
+    normal_value: int,
+) -> Optional[int]:
+    low = text.lower()
+    if "fastboot" in low:
+        return fastboot_value
+    if "recovery" in low:
+        return recovery_value
+    if "system" in low or "normal" in low:
+        return normal_value
+    return None
+
+
+def _cfg_insn_successors(ins: Any, next_addr: Optional[int], by_addr: Dict[int, Any]) -> List[int]:
+    mn = ins.mnemonic
+    op = ins.op_str
+    tgt = _branch_target(op)
+    if mn in ("cbz", "cbnz") or _block_is_cond_branch(mn):
+        succs: List[int] = []
+        if next_addr is not None:
+            succs.append(next_addr)
+        if tgt is not None and tgt in by_addr:
+            succs.append(tgt)
+        return succs
+    if mn in ("b", "b.w"):
+        return [tgt] if tgt is not None and tgt in by_addr else []
+    if _block_ends_flow(mn, op):
+        return []
+    return [next_addr] if next_addr is not None else []
+
+
+def _collect_key_press_branches(
+    insns: List[Any],
+    key_detect_addr: int,
+) -> Tuple[Dict[int, Tuple[int, int]], Dict[int, int]]:
+    by_addr = {ins.address: ins for ins in insns}
+    records: Dict[int, Tuple[int, int]] = {}
+    branch_pressed: Dict[int, int] = {}
+    n = len(insns)
+    for idx, ins in enumerate(insns):
+        if ins.mnemonic not in ("ldrh", "ldrh.w"):
+            continue
+        m = re.match(r"^(r\d+),\s*\[(r\d+)(?:,\s*#(0x[0-9a-fA-F]+|\d+))?\]$", ins.op_str.strip())
+        if not m:
+            continue
+        dst = m.group(1)
+        off = int(m.group(3), 0) if m.group(3) else 0
+        call_idx: Optional[int] = None
+        for j in range(idx + 1, min(n, idx + 6)):
+            cand = insns[j]
+            if cand.address - ins.address > 12:
+                break
+            if cand.mnemonic in ("bl", "blx"):
+                if _branch_target(cand.op_str) == key_detect_addr:
+                    call_idx = j
+                break
+            if _block_is_cond_branch(cand.mnemonic) or cand.mnemonic in ("b", "b.w", "cbz", "cbnz"):
+                break
+        if call_idx is None:
+            continue
+        cmp_idx: Optional[int] = None
+        for j in range(call_idx + 1, min(n, call_idx + 4)):
+            cand = insns[j]
+            if cand.mnemonic in ("cmp", "cmp.w"):
+                mo = re.match(r"^(r\d+),\s*#0$", cand.op_str.strip())
+                if mo and mo.group(1) in (dst, "r0"):
+                    cmp_idx = j
+                break
+            if cand.mnemonic in ("bl", "blx", "b", "b.w"):
+                break
+        if cmp_idx is None or cmp_idx + 1 >= n:
+            continue
+        br = insns[cmp_idx + 1]
+        bn = br.mnemonic
+        tgt = _branch_target(br.op_str)
+        next_addr = insns[cmp_idx + 2].address if cmp_idx + 2 < n else None
+        pressed: Optional[int] = None
+        if bn in ("beq", "cbz"):
+            pressed = next_addr
+        elif bn in ("bne", "cbnz"):
+            pressed = tgt if tgt is not None and tgt in by_addr else None
+        if pressed is None or pressed not in by_addr:
+            continue
+        records.setdefault(off, (pressed, br.address))
+        branch_pressed[br.address] = pressed
+    return records, branch_pressed
+
+
+def _trace_stored_constants(
+    starts: List[int],
+    insns: List[Any],
+    by_addr: Dict[int, Any],
+    addr_space: AddressSpace,
+    pressed_only_branches: Dict[int, int],
+) -> Set[int]:
+    idx_by_addr = {ins.address: i for i, ins in enumerate(insns)}
+    found: Set[int] = set()
+    queue: Deque[Tuple[int, Tuple[Tuple[str, int], ...]]] = deque()
+    for s in starts:
+        if s in by_addr:
+            queue.append((s, ()))
+    visited: Set[Tuple[int, Tuple[Tuple[str, int], ...]]] = set()
+    steps = 0
+    while queue and steps < 6000:
+        pc, state = queue.popleft()
+        key = (pc, state)
+        if key in visited:
+            continue
+        visited.add(key)
+        steps += 1
+        ins = by_addr.get(pc)
+        if ins is None:
+            continue
+        regs = dict(state)
+        mn = ins.mnemonic
+        op = ins.op_str.strip()
+        idx = idx_by_addr[pc]
+        next_addr = insns[idx + 1].address if idx + 1 < len(insns) else None
+        stop_here = False
+        if mn in ("str", "str.w", "strb", "strb.w", "strh", "strh.w"):
+            ms = re.match(r"^(r\d+),\s*\[(r\d+|sp)", op)
+            if ms and ms.group(2) != "sp":
+                v = regs.get(ms.group(1))
+                if v is not None and 0 <= v <= 0xFFFF:
+                    found.add(v)
+                    stop_here = True
+        elif mn in ("movs", "mov", "mov.w"):
+            mi = re.match(r"^(r\d+),\s*#(0x[0-9a-fA-F]+|\d+)$", op)
+            mr = re.match(r"^(r\d+),\s*(r\d+)$", op)
+            if mi:
+                regs[mi.group(1)] = int(mi.group(2), 0) & 0xFFFFFFFF
+            elif mr:
+                src = regs.get(mr.group(2))
+                if src is not None:
+                    regs[mr.group(1)] = src
+                else:
+                    regs.pop(mr.group(1), None)
+        elif mn == "movw":
+            mi = re.match(r"^(r\d+),\s*#(0x[0-9a-fA-F]+|\d+)$", op)
+            if mi:
+                regs[mi.group(1)] = int(mi.group(2), 0) & 0xFFFF
+        elif mn in ("ldr", "ldr.w", "ldrb", "ldrh", "ldrb.w", "ldrh.w") and "[pc" in op:
+            ml = re.match(r"^(r\d+),\s*\[pc(?:,\s*#(-?0x[0-9a-fA-F]+|-?\d+))?\]$", op)
+            if ml:
+                imm = int(ml.group(2), 0) if ml.group(2) else 0
+                pc_base = ((pc + 4) & ~3) + imm
+                val = addr_space.read_u32(pc_base)
+                if val is not None:
+                    regs[ml.group(1)] = val
+                else:
+                    regs.pop(ml.group(1), None)
+        elif mn in ("bl", "blx"):
+            for r in ("r0", "r1", "r2", "r3", "r12"):
+                regs.pop(r, None)
+        elif mn == "ldrd":
+            for rr in re.findall(r"r\d+", op):
+                regs.pop(rr, None)
+        elif mn in ("pop", "pop.w"):
+            for rr in re.findall(r"r\d+", op):
+                regs.pop(rr, None)
+        elif (
+            op
+            and mn not in ("cmp", "cmp.w", "cmn", "tst", "teq", "push", "push.w", "nop", "dmb", "dsb", "isb", "svc", "bkpt", "udf", "it", "itt", "ite", "itte", "iten", "itee")
+            and not mn.startswith(("b", "cb", "tb"))
+        ):
+            first = op.split(",")[0].strip()
+            if re.match(r"^r\d+$", first):
+                regs.pop(first, None)
+            if mn.startswith("ldm"):
+                for rr in re.findall(r"r\d+", op.split(",", 1)[1] if "," in op else ""):
+                    regs.pop(rr, None)
+        if stop_here:
+            succs = []
+        elif pc in pressed_only_branches:
+            succs = [pressed_only_branches[pc]]
+        else:
+            succs = _cfg_insn_successors(ins, next_addr, by_addr)
+        new_state = tuple(sorted(regs.items()))
+        for s in succs:
+            if s not in by_addr:
+                continue
+            nk = (s, new_state)
+            if nk not in visited:
+                queue.append(nk)
+    return found
+
+
+def _find_volume_key_directions(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    key_detect_addr: Optional[int],
+    fastboot_value: int,
+    recovery_value: int,
+    normal_value: int,
+) -> Optional[Tuple[int, int]]:
+    if key_detect_addr is None:
+        return None
+    up_re = re.compile(r"volume[\s_-]*up", re.IGNORECASE)
+    down_re = re.compile(r"volume[\s_-]*down", re.IGNORECASE)
+    for va, fn in report.functions.items():
+        if fn.isa != InstructionSet.THUMB or fn.size <= 0:
+            continue
+        up_text = next((s for s in fn.string_refs if up_re.search(s)), None)
+        down_text = next((s for s in fn.string_refs if down_re.search(s)), None)
+        if not up_text or not down_text:
+            continue
+        up_mode = _prompt_mode_value(up_text, fastboot_value, recovery_value, normal_value)
+        down_mode = _prompt_mode_value(down_text, fastboot_value, recovery_value, normal_value)
+        if up_mode is None or down_mode is None or up_mode == down_mode:
+            continue
+        insns = decode_cfg_function(va, report, addr_space, disasm)
+        if len(insns) < 6:
+            continue
+        by_addr = {ins.address: ins for ins in insns}
+        records, branch_pressed = _collect_key_press_branches(insns, key_detect_addr)
+        if not records:
+            continue
+        up_candidates: Set[int] = set()
+        down_candidates: Set[int] = set()
+        for off, (pressed_addr, _branch_addr) in records.items():
+            vals = _trace_stored_constants([pressed_addr], insns, by_addr, addr_space, branch_pressed)
+            if up_mode in vals and down_mode not in vals:
+                up_candidates.add(off)
+            if down_mode in vals and up_mode not in vals:
+                down_candidates.add(off)
+        if len(up_candidates) == 1 and len(down_candidates) == 1 and up_candidates != down_candidates:
+            return (next(iter(up_candidates)), next(iter(down_candidates)))
+    return None
+
+
 def discover_modern_text_menu_primitives(
     report: AnalysisReport,
     addr_space: AddressSpace,
@@ -1683,6 +1960,7 @@ def discover_modern_text_menu_primitives(
         c_insns = _linear_thumb_insns(addr_space, disasm, cursor_addr, min(report.functions[cursor_addr].size, 96))
         bl_count = sum(1 for ins in c_insns if ins.mnemonic in ("bl", "blx"))
         prim.cursor_is_pixel_xy = bl_count >= 2
+    prim.text_font_scale = _discover_text_font_scale(report, addr_space, disasm, printf_addr)
     if printf_addr is None or clear_addr is None or cursor_addr is None:
         prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
 
@@ -1738,6 +2016,18 @@ def discover_modern_text_menu_primitives(
         prim.key_struct_addr = key_struct
         prim.key_up_offset = key_up
         prim.key_down_offset = key_down
+        volume_dirs = _find_volume_key_directions(
+            report,
+            addr_space,
+            disasm,
+            key_detect_va,
+            prim.fastboot_value,
+            prim.recovery_value,
+            prim.normal_value,
+        )
+        if volume_dirs is not None and key_struct is not None:
+            prim.key_up_offset = volume_dirs[0]
+            prim.key_down_offset = volume_dirs[1]
         prim.key_power_offset = _find_key_power_offset(
             report, addr_space, disasm, key_detect_va, key_struct
         )
@@ -2147,6 +2437,34 @@ def _build_vivid_argb8888_payload(
     assert prim.bgx_var is not None
     assert prim.eorx_var is not None
 
+    scale = prim.text_font_scale if prim.text_font_scale in (1, 2, 3, 4) else 2
+    char_w = 8 * scale
+    glyph_h = 16 * scale
+    hdr_h = 112
+    ftr_h = 96
+    card_text_pad = max(0, (64 - glyph_h) // 2)
+    title_text = b"BOOT MENU | SELECT MODE"
+    footer_text = b"VOL+: Up  |  VOL-: Down  |  PWR: Select"
+    card_texts = (
+        b">> [ 1. RECOVERY MODE ] <<",
+        b">> [ 2. FASTBOOT MODE ] <<",
+        b">> [ 3. NORMAL BOOT ] <<",
+        b"[ 1. RECOVERY MODE ]",
+        b"[ 2. FASTBOOT MODE ]",
+        b"[ 3. NORMAL BOOT ]",
+    )
+    cfm_texts = (
+        b"Starting Recovery...",
+        b"Starting Fastboot...",
+        b"Starting System...",
+    )
+    card_halfw = [len(s) * char_w // 2 for s in card_texts]
+    card_lens = [len(s) for s in card_texts]
+    cfm_halfw = [len(s) * char_w // 2 for s in cfm_texts]
+    cfm_lens = [len(s) for s in cfm_texts]
+    title_halfw = len(title_text) * char_w // 2
+    footer_halfw = len(footer_text) * char_w // 2
+
     c_bg = rgb565_to_argb8888(theme.bg)
     c_hdr_bg = rgb565_to_argb8888(theme.header_bg)
     c_hdr_fg = rgb565_to_argb8888(theme.header_fg)
@@ -2192,14 +2510,6 @@ def _build_vivid_argb8888_payload(
     b.subs_imm(6, 7)
 
     b.mov_reg(0, 10)
-    b.lsrs_imm(7, 0, 3)
-    b.subs_imm(7, 28)
-    b.bcc_label(10, "col_ok")
-    b.movs_imm(7, 0)
-    b.label("col_ok")
-    b.lsrs_imm(7, 7, 1)
-
-    b.mov_reg(0, 10)
     b.lsrs_imm(11, 0, 3)
 
     b.movs_imm(5, 0)
@@ -2215,14 +2525,14 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(0, c_hdr_bg)
     b.mov_reg(12, 0)
     b.movs_imm(0, 0)
-    b.movs_imm(1, 80)
+    b.movs_imm(1, hdr_h)
     b.movs_imm(2, 0)
     b.mov_reg(3, 10)
     b.bl_label("fill_box")
 
     b.ldr_lit(0, c_accent)
     b.mov_reg(12, 0)
-    b.movs_imm(0, 80)
+    b.movs_imm(0, hdr_h)
     b.movs_imm(1, 8)
     b.movs_imm(2, 0)
     b.mov_reg(3, 10)
@@ -2232,11 +2542,17 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(1, c_hdr_bg)
     b.bl_label("set_color")
     if prim.cursor_is_pixel_xy:
-        b.lsls_imm(0, 7, 3)
-        b.movs_imm(1, 32)
+        b.mov_reg(0, 10)
+        b.lsrs_imm(0, 0, 1)
+        b.ldr_lit(2, title_halfw)
+        b.subs_reg(0, 0, 2)
+        b.movs_imm(1, max(0, (hdr_h - glyph_h) // 2))
     else:
         b.movs_imm(0, 2)
-        b.mov_reg(1, 7)
+        b.mov_reg(1, 10)
+        b.lsrs_imm(1, 1, 3)
+        b.subs_imm(1, len(title_text))
+        b.lsrs_imm(1, 1, 1)
     b.bl_abs(prim.video_set_cursor_addr)
     b.adr_label(0, "str_hdr")
     b.bl_abs(prim.video_printf_addr)
@@ -2244,8 +2560,8 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(0, c_ftr_bg)
     b.mov_reg(12, 0)
     b.mov_reg(0, 9)
-    b.subs_imm(0, 80)
-    b.movs_imm(1, 80)
+    b.subs_imm(0, ftr_h)
+    b.movs_imm(1, ftr_h)
     b.movs_imm(2, 0)
     b.mov_reg(3, 10)
     b.bl_label("fill_box")
@@ -2254,14 +2570,20 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(1, c_ftr_bg)
     b.bl_label("set_color")
     if prim.cursor_is_pixel_xy:
-        b.lsls_imm(0, 7, 3)
+        b.mov_reg(0, 10)
+        b.lsrs_imm(0, 0, 1)
+        b.ldr_lit(2, footer_halfw)
+        b.subs_reg(0, 0, 2)
         b.mov_reg(1, 9)
-        b.subs_imm(1, 48)
+        b.subs_imm(1, ftr_h - max(0, (ftr_h - glyph_h) // 2))
     else:
         b.mov_reg(0, 9)
         b.lsrs_imm(0, 0, 4)
         b.subs_imm(0, 3)
-        b.mov_reg(1, 7)
+        b.mov_reg(1, 10)
+        b.lsrs_imm(1, 1, 3)
+        b.subs_imm(1, len(footer_text))
+        b.lsrs_imm(1, 1, 1)
     b.bl_abs(prim.video_set_cursor_addr)
     b.adr_label(0, "str_ftr")
     b.bl_abs(prim.video_printf_addr)
@@ -2372,14 +2694,27 @@ def _build_vivid_argb8888_payload(
     b.ldr_lit(1, c_bg)
     b.bl_label("set_color")
     if prim.cursor_is_pixel_xy:
-        b.lsls_imm(0, 7, 3)
+        b.lsls_imm(0, 5, 2)
+        b.adr_label(2, "tbl_cfm_halfw")
+        b.ldr_reg(2, 2, 0)
+        b.mov_reg(0, 10)
+        b.lsrs_imm(0, 0, 1)
+        b.subs_reg(0, 0, 2)
         b.mov_reg(1, 6)
         b.adds_imm(1, 6)
         b.lsls_imm(1, 1, 4)
+        if card_text_pad != 24:
+            b.subs_imm(1, 24 - card_text_pad)
     else:
         b.mov_reg(0, 6)
         b.adds_imm(0, 6)
-        b.mov_reg(1, 7)
+        b.lsls_imm(2, 5, 2)
+        b.adr_label(3, "tbl_cfm_len")
+        b.ldr_reg(2, 3, 2)
+        b.mov_reg(1, 10)
+        b.lsrs_imm(1, 1, 3)
+        b.subs_reg(1, 1, 2)
+        b.lsrs_imm(1, 1, 1)
     b.bl_abs(prim.video_set_cursor_addr)
 
     b.adr_label(0, "str_cfm")
@@ -2415,7 +2750,7 @@ def _build_vivid_argb8888_payload(
 
     b.label("draw_cards")
     b.push16(0x10, lr=True)
-    b.sub_sp_imm(24)
+    b.sub_sp_imm(28)
     b.movs_imm(4, 0)
 
     b.label("card_loop")
@@ -2455,6 +2790,7 @@ def _build_vivid_argb8888_payload(
     b.adds_imm3(2, 4, 3)
 
     b.label("card_paint")
+    b.str_sp_imm(2, 24)
     b.str_sp_imm(0, 12)
     b.str_sp_imm(1, 16)
     b.movs_imm(0, 29)
@@ -2485,12 +2821,26 @@ def _build_vivid_argb8888_payload(
     b.bl_label("set_color")
 
     if prim.cursor_is_pixel_xy:
-        b.lsls_imm(0, 7, 3)
-        b.ldr_sp_imm(1, 0)
-        b.lsls_imm(1, 1, 4)
+        b.ldr_sp_imm(2, 24)
+        b.lsls_imm(2, 2, 2)
+        b.adr_label(1, "tbl_card_halfw")
+        b.ldr_reg(2, 1, 2)
+        b.mov_reg(0, 10)
+        b.lsrs_imm(0, 0, 1)
+        b.subs_reg(0, 0, 2)
+        b.ldr_sp_imm(1, 4)
+        if card_text_pad:
+            b.adds_imm(1, card_text_pad)
     else:
+        b.ldr_sp_imm(2, 24)
+        b.lsls_imm(2, 2, 2)
+        b.adr_label(1, "tbl_card_len")
+        b.ldr_reg(2, 1, 2)
+        b.mov_reg(1, 10)
+        b.lsrs_imm(1, 1, 3)
+        b.subs_reg(1, 1, 2)
+        b.lsrs_imm(1, 1, 1)
         b.ldr_sp_imm(0, 0)
-        b.mov_reg(1, 7)
     b.bl_abs(prim.video_set_cursor_addr)
 
     b.ldr_sp_imm(0, 20)
@@ -2499,7 +2849,7 @@ def _build_vivid_argb8888_payload(
     b.adds_imm(4, 1)
     b.cmp_imm(4, 3)
     b.bcc_label(11, "card_loop")
-    b.add_sp_imm(24)
+    b.add_sp_imm(28)
     b.pop16(0x10, pc=True)
 
     b.label("set_color")
@@ -2559,36 +2909,39 @@ def _build_vivid_argb8888_payload(
     b.emit_word(c_fb_bg)
     b.emit_word(c_norm_bg)
 
+    b.label("tbl_card_halfw")
+    for v in card_halfw:
+        b.emit_word(v)
+    b.label("tbl_card_len")
+    for v in card_lens:
+        b.emit_word(v)
+
+    b.label("tbl_cfm_halfw")
+    for v in cfm_halfw:
+        b.emit_word(v)
+    b.label("tbl_cfm_len")
+    for v in cfm_lens:
+        b.emit_word(v)
+
     b.label("tbl_modes")
     b.emit_bytes_raw(bytes([prim.recovery_value & 0xFF, prim.fastboot_value & 0xFF, prim.normal_value & 0xFF, 0]))
 
     b.align4()
     b.label("str_hdr")
-    b.emit_bytes_raw(b"  BOOT MENU | SELECT MODE   \x00")
+    b.emit_bytes_raw(title_text + b"\x00")
     b.align4()
     b.label("str_ftr")
-    b.emit_bytes_raw(b" VOL-: Next | PWR: Select   \x00")
+    b.emit_bytes_raw(footer_text + b"\x00")
     b.align4()
     b.label("str_cards")
-    for s in (
-        b" >> [ 1. RECOVERY MODE ] << \x00",
-        b" >> [ 2. FASTBOOT MODE ] << \x00",
-        b" >> [ 3.  NORMAL BOOT  ] << \x00",
-        b"    [ 1. RECOVERY MODE ]    \x00",
-        b"    [ 2. FASTBOOT MODE ]    \x00",
-        b"    [ 3.  NORMAL BOOT  ]    \x00",
-    ):
-        assert len(s) == 29
-        b.emit_bytes_raw(s)
+    for s in card_texts:
+        assert len(s) <= 28
+        b.emit_bytes_raw(s + b"\x00" * (29 - len(s)))
     b.align4()
     b.label("str_cfm")
-    for s in (
-        b"    Starting Recovery...    \x00",
-        b"    Starting Fastboot...    \x00",
-        b"    Starting System...      \x00",
-    ):
-        assert len(s) == 29
-        b.emit_bytes_raw(s)
+    for s in cfm_texts:
+        assert len(s) <= 28
+        b.emit_bytes_raw(s + b"\x00" * (29 - len(s)))
 
     return b.finalize()
 

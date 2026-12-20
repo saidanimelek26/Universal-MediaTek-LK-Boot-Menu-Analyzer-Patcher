@@ -18,6 +18,7 @@ from lk_analyzer.cert_bypass import (
     CertBypassError,
     MtklkImage,
     build_cert2_bypass,
+    extract_existing_cert2,
     normalize_cert_bypass_mode,
     parse_cert2,
     try_apply_cert_bypass,
@@ -335,6 +336,40 @@ class Cert2ModuleTests(unittest.TestCase):
         self.assertEqual(res.trailing_zero_padding_trimmed, 0)
         self.assertGreater(len(out), len(raw))
         self.assertTrue(out.endswith(b"\x00" * 64 + b"\xAA" * 32))
+
+    def test_rebypass_already_wrapped_image(self) -> None:
+        raw = build_synthetic_image()
+        patched = bytearray(raw)
+        patched[0x200 + PATCH_OFF] ^= 0xFF
+        wrapped, res = try_apply_cert_bypass(bytes(patched), "wrap", target_partition="lk")
+        self.assertEqual(res.status, "bypassed", res.errors)
+        self.assertTrue(res.applied)
+        lk_wrapped = MtklkImage.parse(wrapped).partitions[0]
+        genuine = extract_existing_cert2(lk_wrapped.cert2.data)
+        self.assertIsNotNone(genuine)
+        self.assertEqual(genuine.raw, MtklkImage.parse(raw).partitions[0].cert2.data)
+
+        out_same, res_same = try_apply_cert_bypass(wrapped, "wrap", target_partition="lk")
+        self.assertEqual(res_same.status, "already_valid")
+        self.assertIs(out_same, wrapped)
+        self.assertEqual(res_same.entries[0].status, "already_matching")
+
+        patched2 = bytearray(wrapped)
+        patched2[0x200 + PATCH_OFF + 4] ^= 0xFF
+        out2, res2 = try_apply_cert_bypass(bytes(patched2), "override", target_partition="lk")
+        self.assertEqual(res2.status, "bypassed", res2.errors)
+        self.assertTrue(res2.applied)
+        self.assertEqual(res2.effective_mode, "wrap")
+        self.assertEqual(res2.entries[0].mode, "wrap")
+        rebuilt = MtklkImage.parse(out2)
+        lk2 = rebuilt.partitions[0]
+        hh, ih = lk2.compute_hashes()
+        ok, detail = verify_cert2_bypass_structure(genuine.raw, lk2.cert2.data, hh, ih, "wrap")
+        self.assertTrue(ok, detail)
+        prefix_end = lk_wrapped.cert2.data.index(genuine.raw) + len(genuine.raw)
+        self.assertEqual(lk2.cert2.data[:prefix_end], lk_wrapped.cert2.data[:prefix_end])
+        self.assertEqual(len(lk2.cert2.data), len(lk_wrapped.cert2.data))
+        self.assertNotEqual(lk2.cert2.data, lk_wrapped.cert2.data)
 
     def test_normalize_modes(self) -> None:
         self.assertEqual(normalize_cert_bypass_mode(None), "auto")
