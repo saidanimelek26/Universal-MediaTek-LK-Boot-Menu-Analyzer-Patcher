@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mtk-lk-boot-analyzer"
-version = "1.1.0"
-description = "Universal MediaTek LK Boot Menu Analyzer & Safe Patcher (One-Command Terminal CLI with Kconfig)"
+version = "1.2.0"
+description = "Universal MediaTek LK Boot Menu Analyzer & Safe Patcher (One-Command Terminal CLI with Kconfig and cert2 secure-boot bypass)"
 requires-python = ">=3.10"
 dependencies = [
     "capstone>=5.0.0",

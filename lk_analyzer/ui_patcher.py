@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .cert_bypass import try_apply_cert_bypass
 from .engine import AnalysisSession
 from .integration_planner import plan_boot_menu_integration
 from .models import Architecture, InstructionSet
@@ -98,6 +99,7 @@ class UIPatchResult:
     verification_checks: List[Dict[str, Any]] = field(default_factory=list)
     verification_stages: Dict[str, Any] = field(default_factory=dict)
     primitives: Optional[LKUIPrimitives] = None
+    cert_bypass: Optional[Dict[str, Any]] = None
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     timestamp_utc: str = ""
@@ -122,6 +124,7 @@ class UIPatchResult:
             "verification_checks": self.verification_checks,
             "verification_stages": self.verification_stages,
             "primitives": self.primitives.to_dict() if self.primitives else None,
+            "cert_bypass": self.cert_bypass,
             "warnings": self.warnings,
             "errors": self.errors,
         }
@@ -698,6 +701,7 @@ def apply_vivid_ui_patch(
     backup_dir: Optional[str] = None,
     include_auto_menu_trigger: bool = True,
     dry_run: bool = False,
+    cert_bypass_mode: str = "auto",
 ) -> UIPatchResult:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     orig_path = Path(session.report.container.file_path).resolve()
@@ -817,7 +821,37 @@ def apply_vivid_ui_patch(
         )
         res.warnings.extend(plan.charging_warnings)
 
-    patched_bytes = bytes(patched_buf)
+    pre_bypass_bytes = bytes(patched_buf)
+
+    container = session.report.container
+    target_part_name: Optional[str] = None
+    if container.mkimg_parts and 0 <= container.selected_part_index < len(container.mkimg_parts):
+        target_part_name = container.mkimg_parts[container.selected_part_index].name
+    patched_bytes, cb_res = try_apply_cert_bypass(
+        pre_bypass_bytes,
+        cert_bypass_mode,
+        target_partition=target_part_name,
+        target_payload_offset=container.payload_offset,
+    )
+    res.cert_bypass = cb_res.to_dict()
+    res.warnings.extend(cb_res.warnings)
+    if cb_res.status in ("error", "parse_failed"):
+        res.errors.extend(cb_res.errors or [f"cert2 bypass failed (status={cb_res.status})"])
+        return res
+    if cb_res.status == "disabled":
+        res.warnings.append(
+            "cert2 secure-boot bypass disabled: the patched image keeps stale cert2 digests and may be "
+            "rejected by the Preloader on secure-boot enforced devices."
+        )
+    container_has_cert_parts = any("cert" in p.name.lower() for p in container.mkimg_parts)
+    if cb_res.status != "disabled" and not cb_res.applied and container_has_cert_parts:
+        res.errors.append(
+            "Image contains certificate partitions but the cert2 bypass was not applied "
+            f"(status={cb_res.status}); refusing to emit a patched image that would fail secure-boot "
+            "verification. Re-run with --cert-bypass off only if you really want an unverified image."
+        )
+        return res
+
     res.patched_size = len(patched_bytes)
     res.patched_sha256 = hashlib.sha256(patched_bytes).hexdigest()
     res.regions_patched = regions_patched
@@ -846,11 +880,21 @@ def apply_vivid_ui_patch(
         and any(i.mnemonic == "pop.w" and "pc" in i.op_str for i in decoded_insns)
     )
 
+    size_detail = f"pre-bypass original={len(orig_raw)} B, patched={len(pre_bypass_bytes)} B"
+    if cb_res.applied:
+        size_detail += (
+            f"; final image with cert2 bypass={len(patched_bytes)} B ({len(patched_bytes) - len(orig_raw):+,} B "
+            f"from cert2 {cb_res.effective_mode} bypass)"
+        )
+        if cb_res.trailing_zero_padding_trimmed:
+            size_detail += (
+                f"; {cb_res.trailing_zero_padding_trimmed:,} B of bypass growth absorbed by trimming trailing zero padding"
+            )
     checks = [
         {
             "check": "binary_size_preserved",
-            "passed": len(patched_bytes) == len(orig_raw),
-            "detail": f"original={len(orig_raw)} B, patched={len(patched_bytes)} B",
+            "passed": len(pre_bypass_bytes) == len(orig_raw),
+            "detail": size_detail,
         },
         {
             "check": "fits_inside_menu_function_span",
@@ -873,6 +917,45 @@ def apply_vivid_ui_patch(
             "detail": f"pixel_format={prim.pixel_format}, bpp={prim.bpp}",
         },
     ]
+    if cb_res.applied:
+        cert_changes = ", ".join(
+            f"{e.partition} ({e.original_cert2_size}->{e.new_cert2_size} B)"
+            for e in cb_res.entries
+            if e.status == "bypassed"
+        )
+        checks.append(
+            {
+                "check": "cert2_secure_boot_bypass_applied",
+                "passed": bool(cb_res.structure_verified),
+                "detail": (
+                    f"mode={cb_res.effective_mode}; bypassed partitions: {', '.join(cb_res.bypassed_partitions)} "
+                    f"[{cert_changes}]; image {cb_res.original_size}->{cb_res.new_size} B "
+                    f"({cb_res.size_delta:+,} B"
+                    + (
+                        f", {cb_res.trailing_zero_padding_trimmed:,} B absorbed from trailing zero padding"
+                        if cb_res.trailing_zero_padding_trimmed
+                        else ""
+                    )
+                    + "); partition payloads and untouched certs re-verified after rebuild"
+                ),
+            }
+        )
+    elif cb_res.status == "disabled":
+        checks.append(
+            {
+                "check": "cert2_secure_boot_bypass_disabled",
+                "passed": True,
+                "detail": "disabled by configuration; stale cert2 digests were intentionally left untouched",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "check": "cert2_secure_boot_bypass_not_required",
+                "passed": True,
+                "detail": f"status={cb_res.status}: " + (cb_res.notes[0] if cb_res.notes else "no cert2 bypass needed"),
+            }
+        )
     res.verification_checks = checks
 
     if not all(c["passed"] for c in checks):
@@ -936,7 +1019,7 @@ def export_ui_patch_report_md(result: UIPatchResult, output_path: str) -> str:
         f"- **Original Binary:** `{result.original_path}` (`{result.original_size:,}` B, SHA-256 `{result.original_sha256}`)",
         f"- **Automatic Backup:** `{result.backup_path or 'N/A (dry-run)'}`",
         f"- **Patched Binary:** `{result.output_path or 'N/A (dry-run)'}` (`{result.patched_size or 0:,}` B, SHA-256 `{result.patched_sha256 or 'N/A'}`)",
-        f"- **UI Code Footprint:** `{result.code_bytes_used}` / `{result.code_bytes_available}` bytes (in-place inside `boot_mode_menu_select`, zero binary growth)",
+        f"- **UI Code Footprint:** `{result.code_bytes_used}` / `{result.code_bytes_available}` bytes (in-place inside `boot_mode_menu_select`; UI code adds zero size growth — any size delta comes only from the cert2 bypass)",
         "",
         "## 1. Visual Layout Preview",
         "",
@@ -975,9 +1058,52 @@ def export_ui_patch_report_md(result: UIPatchResult, output_path: str) -> str:
     for c in result.verification_checks:
         lines.append(f"| `{c['check']}` | `{c['passed']}` | {c['detail']} |")
 
+    lines += ["", "## 4. Cert2 Secure-Boot Certificate Bypass", ""]
+    cb = result.cert_bypass
+    if cb:
+        mode_txt = "DRY-RUN PREVIEW (IN-MEMORY, NO BINARY WRITTEN)" if result.dry_run else "APPLIED TO OUTPUT IMAGE"
+        lines += [
+            f"- **State:** `{mode_txt}`",
+            f"- **Requested Mode:** `{cb.get('requested_mode')}`",
+            f"- **Effective Mode:** `{cb.get('effective_mode') or 'N/A'}`",
+            f"- **Status:** `{cb.get('status')}`",
+            f"- **Applied:** `{cb.get('applied')}`",
+            f"- **Structure Re-verified After Rebuild:** `{cb.get('structure_verified')}`",
+            f"- **Image Size (pre-bypass -> final):** `{cb.get('original_size', 0):,}` -> `{cb.get('new_size', 0):,}` B (`{cb.get('size_delta', 0):+,}` B)",
+            f"- **Target Partition:** `{cb.get('target_partition') or 'auto'}`",
+            f"- **Bypassed Partitions:** `{', '.join(cb.get('bypassed_partitions') or []) or 'none'}`",
+            f"- **Final Image SHA-256:** `{cb.get('new_sha256')}`",
+        ]
+        entries = cb.get("entries") or []
+        if entries:
+            lines += [
+                "",
+                "| Partition | Status | Cert2 | Cert2 Size (old -> new) | Partition Data SHA-256 | Structure Verified | Note |",
+                "|---|---|---|---|---|---|---|",
+            ]
+            for e in entries:
+                old_sz = e.get("original_cert2_size")
+                new_sz = e.get("new_cert2_size")
+                size_txt = f"{old_sz} -> {new_sz} B" if old_sz is not None else "N/A"
+                verified_txt = str(e.get("structure_verified")) if e.get("status") == "bypassed" else "n/a"
+                note = str(e.get("note") or "").replace("|", "\\|").replace("\n", " ")
+                lines.append(
+                    f"| `{e.get('partition')}` | `{e.get('status')}` | `{e.get('cert2_name') or 'N/A'}` | {size_txt} "
+                    f"| `{e.get('image_hash') or 'N/A'}` | `{verified_txt}` | {note} |"
+                )
+            lines.append("")
+        for n in cb.get("notes") or []:
+            lines.append(f"- **Note:** {n}")
+        for w in cb.get("warnings") or []:
+            lines.append(f"- **Warning:** {w}")
+        for er in cb.get("errors") or []:
+            lines.append(f"- **Error:** {er}")
+    else:
+        lines.append("- No cert2 bypass information recorded.")
+
     lines += [
         "",
-        "## 4. Verification Stages",
+        "## 5. Verification Stages",
         "",
         f"1. **Analysis Completed:** `{st.get('1_analysis_completed', False)}`",
         f"2. **Patch Generated:** `{st.get('2_patch_generated', False)}`",
@@ -986,9 +1112,8 @@ def export_ui_patch_report_md(result: UIPatchResult, output_path: str) -> str:
         f"5. **Physical Hardware Boot-Tested:** `{st.get('5_physical_hardware_boot_tested', False)}` _(Not performed by static tool)_",
     ]
     if result.warnings:
-        lines += ["", "## 5. Warnings", ""]
+        lines += ["", "## 6. Warnings", ""]
         for w in result.warnings:
             lines.append(f"- {w}")
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(out.resolve())
-

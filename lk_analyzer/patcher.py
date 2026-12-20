@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .cert_bypass import try_apply_cert_bypass
 from .config_manager import (
     ConfigValidationResult,
     parse_hex_or_int,
@@ -41,6 +42,7 @@ class PatchExecutionResult:
     validation: Optional[ConfigValidationResult] = None
     post_checks: List[Dict[str, Any]] = field(default_factory=list)
     verification_stages: Dict[str, Any] = field(default_factory=dict)
+    cert_bypass: Optional[Dict[str, Any]] = None
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     timestamp_utc: str = ""
@@ -79,6 +81,7 @@ class PatchExecutionResult:
             "validation": self.validation.to_dict() if self.validation else None,
             "post_checks": self.post_checks,
             "verification_stages": self.verification_stages,
+            "cert_bypass": self.cert_bypass,
             "errors": self.errors,
             "warnings": self.warnings,
         }
@@ -135,6 +138,7 @@ def apply_safe_patch(
     output_path: Optional[str] = None,
     backup_dir: Optional[str] = None,
     dry_run: bool = False,
+    cert_bypass_mode: str = "auto",
 ) -> PatchExecutionResult:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     orig_path = Path(session.report.container.file_path).resolve()
@@ -262,13 +266,42 @@ def apply_safe_patch(
             }
         )
 
-    patched_bytes = bytes(patched_buf)
+    pre_bypass_bytes = bytes(patched_buf)
 
-    diffs = [i for i in range(len(orig_raw)) if orig_raw[i] != patched_bytes[i]]
+    container = session.report.container
+    target_part_name: Optional[str] = None
+    if container.mkimg_parts and 0 <= container.selected_part_index < len(container.mkimg_parts):
+        target_part_name = container.mkimg_parts[container.selected_part_index].name
+    patched_bytes, cb_res = try_apply_cert_bypass(
+        pre_bypass_bytes,
+        cert_bypass_mode,
+        target_partition=target_part_name,
+        target_payload_offset=container.payload_offset,
+    )
+    res.cert_bypass = cb_res.to_dict()
+    res.warnings.extend(cb_res.warnings)
+    if cb_res.status in ("error", "parse_failed"):
+        res.errors.extend(cb_res.errors or [f"cert2 bypass failed (status={cb_res.status})"])
+        return res
+    if cb_res.status == "disabled":
+        res.warnings.append(
+            "cert2 secure-boot bypass disabled: the patched image keeps stale cert2 digests and may be "
+            "rejected by the Preloader on secure-boot enforced devices."
+        )
+    container_has_cert_parts = any("cert" in p.name.lower() for p in container.mkimg_parts)
+    if cb_res.status != "disabled" and not cb_res.applied and container_has_cert_parts:
+        res.errors.append(
+            "Image contains certificate partitions but the cert2 bypass was not applied "
+            f"(status={cb_res.status}); refusing to emit a patched image that would fail secure-boot "
+            "verification. Re-run with --cert-bypass off only if you really want an unverified image."
+        )
+        return res
+
+    pre_diffs = [i for i in range(len(orig_raw)) if orig_raw[i] != pre_bypass_bytes[i]]
     out_of_range_diffs = [
-        i for i in diffs if not any(lo <= i < hi for lo, hi in allowed_ranges)
+        i for i in pre_diffs if not any(lo <= i < hi for lo, hi in allowed_ranges)
     ]
-    res.changed_byte_count = len(diffs)
+    res.changed_byte_count = len(pre_diffs)
     res.patched_size = len(patched_bytes)
     res.patched_sha256 = hashlib.sha256(patched_bytes).hexdigest()
     res.patched_md5 = hashlib.md5(patched_bytes).hexdigest()
@@ -279,21 +312,31 @@ def apply_safe_patch(
         orig_raw, poff_base, base_va, containing_fn.address, containing_fn.end_address, int_va, isa, session
     )
     res.after_disassembly = _disasm_context_bytes(
-        patched_bytes, poff_base, base_va, containing_fn.address, containing_fn.end_address, int_va, isa, session
+        pre_bypass_bytes, poff_base, base_va, containing_fn.address, containing_fn.end_address, int_va, isa, session
     )
 
     after_site_row = next((r for r in res.after_disassembly if int(r["address"], 16) == int_va), None)
+    size_detail = f"pre-bypass original={len(orig_raw)} bytes, patched={len(pre_bypass_bytes)} bytes"
+    if cb_res.applied:
+        size_detail += (
+            f"; final image with cert2 bypass={len(patched_bytes)} bytes ({len(patched_bytes) - len(orig_raw):+,} B "
+            f"from cert2 {cb_res.effective_mode} bypass)"
+        )
+        if cb_res.trailing_zero_padding_trimmed:
+            size_detail += (
+                f"; {cb_res.trailing_zero_padding_trimmed:,} B of bypass growth absorbed by trimming trailing zero padding"
+            )
     post_checks = [
         {
             "check": "binary_size_preserved",
-            "passed": len(patched_bytes) == len(orig_raw),
-            "detail": f"original={len(orig_raw)} bytes, patched={len(patched_bytes)} bytes",
+            "passed": len(pre_bypass_bytes) == len(orig_raw),
+            "detail": size_detail,
         },
         {
             "check": "only_target_range_modified",
-            "passed": len(out_of_range_diffs) == 0 and len(diffs) > 0,
+            "passed": len(out_of_range_diffs) == 0 and len(pre_diffs) > 0,
             "detail": (
-                f"changed_bytes={len(diffs)} inside "
+                f"changed_bytes={len(pre_diffs)} inside "
                 + ", ".join(f"[0x{lo:x}, 0x{hi:x})" for lo, hi in allowed_ranges)
             ),
         },
@@ -314,7 +357,7 @@ def apply_safe_patch(
     ]
     if res.extra_regions:
         extra_ok = all(
-            hashlib.sha256(patched_bytes[int(er["file_offset"], 16) : int(er["file_offset"], 16) + int(er["size"])]).hexdigest()
+            hashlib.sha256(pre_bypass_bytes[int(er["file_offset"], 16) : int(er["file_offset"], 16) + int(er["size"])]).hexdigest()
             == er["replacement_sha256"]
             for er in res.extra_regions
         )
@@ -325,6 +368,45 @@ def apply_safe_patch(
                 "detail": ", ".join(
                     f"{er['name']} @ {er['address']} ({er['size']} B)" for er in res.extra_regions
                 ),
+            }
+        )
+    if cb_res.applied:
+        cert_changes = ", ".join(
+            f"{e.partition} ({e.original_cert2_size}->{e.new_cert2_size} B)"
+            for e in cb_res.entries
+            if e.status == "bypassed"
+        )
+        post_checks.append(
+            {
+                "check": "cert2_secure_boot_bypass_applied",
+                "passed": bool(cb_res.structure_verified),
+                "detail": (
+                    f"mode={cb_res.effective_mode}; bypassed partitions: {', '.join(cb_res.bypassed_partitions)} "
+                    f"[{cert_changes}]; image {cb_res.original_size}->{cb_res.new_size} B "
+                    f"({cb_res.size_delta:+,} B"
+                    + (
+                        f", {cb_res.trailing_zero_padding_trimmed:,} B absorbed from trailing zero padding"
+                        if cb_res.trailing_zero_padding_trimmed
+                        else ""
+                    )
+                    + "); partition payloads and untouched certs re-verified after rebuild"
+                ),
+            }
+        )
+    elif cb_res.status == "disabled":
+        post_checks.append(
+            {
+                "check": "cert2_secure_boot_bypass_disabled",
+                "passed": True,
+                "detail": "disabled by configuration; stale cert2 digests were intentionally left untouched",
+            }
+        )
+    else:
+        post_checks.append(
+            {
+                "check": "cert2_secure_boot_bypass_not_required",
+                "passed": True,
+                "detail": f"status={cb_res.status}: " + (cb_res.notes[0] if cb_res.notes else "no cert2 bypass needed"),
             }
         )
     res.post_checks = post_checks
@@ -459,9 +541,52 @@ def export_patch_report_md(result: PatchExecutionResult, output_path: str) -> st
     for c in result.post_checks:
         lines.append(f"| `{c['check']}` | `{c['passed']}` | {c['detail']} |")
 
+    lines += ["", "## 5. Cert2 Secure-Boot Certificate Bypass", ""]
+    cb = result.cert_bypass
+    if cb:
+        mode_txt = "DRY-RUN PREVIEW (IN-MEMORY, NO BINARY WRITTEN)" if result.dry_run else "APPLIED TO OUTPUT IMAGE"
+        lines += [
+            f"- **State:** `{mode_txt}`",
+            f"- **Requested Mode:** `{cb.get('requested_mode')}`",
+            f"- **Effective Mode:** `{cb.get('effective_mode') or 'N/A'}`",
+            f"- **Status:** `{cb.get('status')}`",
+            f"- **Applied:** `{cb.get('applied')}`",
+            f"- **Structure Re-verified After Rebuild:** `{cb.get('structure_verified')}`",
+            f"- **Image Size (pre-bypass -> final):** `{cb.get('original_size', 0):,}` -> `{cb.get('new_size', 0):,}` B (`{cb.get('size_delta', 0):+,}` B)",
+            f"- **Target Partition:** `{cb.get('target_partition') or 'auto'}`",
+            f"- **Bypassed Partitions:** `{', '.join(cb.get('bypassed_partitions') or []) or 'none'}`",
+            f"- **Final Image SHA-256:** `{cb.get('new_sha256')}`",
+        ]
+        entries = cb.get("entries") or []
+        if entries:
+            lines += [
+                "",
+                "| Partition | Status | Cert2 | Cert2 Size (old -> new) | Partition Data SHA-256 | Structure Verified | Note |",
+                "|---|---|---|---|---|---|---|",
+            ]
+            for e in entries:
+                old_sz = e.get("original_cert2_size")
+                new_sz = e.get("new_cert2_size")
+                size_txt = f"{old_sz} -> {new_sz} B" if old_sz is not None else "N/A"
+                verified_txt = str(e.get("structure_verified")) if e.get("status") == "bypassed" else "n/a"
+                note = str(e.get("note") or "").replace("|", "\\|").replace("\n", " ")
+                lines.append(
+                    f"| `{e.get('partition')}` | `{e.get('status')}` | `{e.get('cert2_name') or 'N/A'}` | {size_txt} "
+                    f"| `{e.get('image_hash') or 'N/A'}` | `{verified_txt}` | {note} |"
+                )
+            lines.append("")
+        for n in cb.get("notes") or []:
+            lines.append(f"- **Note:** {n}")
+        for w in cb.get("warnings") or []:
+            lines.append(f"- **Warning:** {w}")
+        for er in cb.get("errors") or []:
+            lines.append(f"- **Error:** {er}")
+    else:
+        lines.append("- No cert2 bypass information recorded.")
+
     lines += [
         "",
-        "## 5. Verification Stage Status",
+        "## 6. Verification Stage Status",
         "",
         f"1. **Analysis Completed:** `{st.get('1_analysis_completed', False)}`",
         f"2. **Patch Generated:** `{st.get('2_patch_generated', False)}`",
@@ -471,7 +596,7 @@ def export_patch_report_md(result: PatchExecutionResult, output_path: str) -> st
     ]
 
     if result.warnings:
-        lines += ["", "## 6. Warnings & Caveats", ""]
+        lines += ["", "## 7. Warnings & Caveats", ""]
         for w in result.warnings:
             lines.append(f"- {w}")
 

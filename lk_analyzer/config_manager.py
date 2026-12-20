@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .cert_bypass import CertBypassError, normalize_cert_bypass_mode
 from .device_info import DeviceIdentity, detect_device_identity
 from .engine import AnalysisSession
 from .integration_planner import IntegrationPlan, plan_boot_menu_integration
@@ -101,6 +102,7 @@ def generate_kconfig(
     auto_boot_menu: bool = True,
     device_identity: Optional[DeviceIdentity] = None,
     device_name: Optional[str] = None,
+    cert_bypass_mode: str = "auto",
 ) -> Dict[str, Any]:
     r = session.report
     c = r.container
@@ -212,6 +214,7 @@ def generate_kconfig(
         "CONFIG_PATCH_MODE": effective_mode,
         "CONFIG_PATCH_UI_THEME": ui_theme,
         "CONFIG_PATCH_AUTO_BOOT_MENU": auto_boot_menu,
+        "CONFIG_PATCH_CERT_BYPASS": cert_bypass_mode,
         "CONFIG_PATCH_STRATEGY": plan.strategy,
         "CONFIG_PATCH_INTEGRATION_ADDR": _hex(plan.integration_address),
         "CONFIG_PATCH_FILE_OFFSET": f"0x{plan.integration_file_offset:x}" if plan.integration_file_offset is not None else None,
@@ -342,6 +345,7 @@ def format_kconfig(cfg: Dict[str, Any]) -> str:
             ("CONFIG_PATCH_MODE", False),
             ("CONFIG_PATCH_UI_THEME", False),
             ("CONFIG_PATCH_AUTO_BOOT_MENU", False),
+            ("CONFIG_PATCH_CERT_BYPASS", False),
             ("CONFIG_PATCH_STRATEGY", False),
             ("CONFIG_PATCH_INTEGRATION_ADDR", True),
             ("CONFIG_PATCH_FILE_OFFSET", True),
@@ -555,6 +559,13 @@ def validate_kconfig_against_binary(
     if patch_mode == "vivid-ui" and ui_theme not in VIVID_THEMES:
         res.errors.append(
             f"Invalid CONFIG_PATCH_UI_THEME '{ui_theme}' (available: {', '.join(sorted(VIVID_THEMES))})."
+        )
+
+    try:
+        normalize_cert_bypass_mode(cfg.get("CONFIG_PATCH_CERT_BYPASS", "auto"))
+    except CertBypassError as exc:
+        res.errors.append(
+            f"Invalid CONFIG_PATCH_CERT_BYPASS '{cfg.get('CONFIG_PATCH_CERT_BYPASS')}': {exc}"
         )
 
     if (

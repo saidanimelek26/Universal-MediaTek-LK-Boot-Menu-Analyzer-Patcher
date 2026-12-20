@@ -5,6 +5,11 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
+from .cert_bypass import (
+    CertBypassError,
+    normalize_cert_bypass_mode,
+    summarize_certificates,
+)
 from .config_manager import (
     apply_plan_to_config,
     generate_kconfig,
@@ -81,6 +86,30 @@ def _print_search(session: AnalysisSession, query: str) -> None:
         print(f"  0x{se.vaddr:08x}  [{refs}]  \"{txt}\"")
 
 
+def _print_cert_bypass(cb: Optional[dict]) -> None:
+    if not cb:
+        return
+    status = str(cb.get("status", "unknown"))
+    req = cb.get("requested_mode", "auto")
+    mode = cb.get("effective_mode") or "-"
+    if cb.get("applied"):
+        parts = []
+        for e in cb.get("entries", []):
+            if e.get("status") == "bypassed":
+                parts.append(
+                    f"partition={e.get('partition')} cert2 {e.get('original_cert2_size')}->{e.get('new_cert2_size')} B"
+                )
+        print(
+            f"  CERT2       : BYPASSED ({mode}) | {'; '.join(parts)} "
+            f"| image {cb.get('original_size', 0):,}->{cb.get('new_size', 0):,} B ({cb.get('size_delta', 0):+,} B) "
+            f"| structure_verified={cb.get('structure_verified')}"
+        )
+        return
+    print(f"  CERT2       : NOT APPLIED (status={status}, requested={req}, mode={mode})")
+    for note in (cb.get("notes") or [])[:2]:
+        print(f"                {note}")
+
+
 def _print_minimal_patch(res: PatchExecutionResult) -> None:
     print(f"  PATCH SITE  : {_fmt_addr(res.integration_address)} (file off 0x{res.file_offset:x}, {res.isa.value if res.isa else 'UNKNOWN'})")
     print(f"  BYTES       : {res.original_bytes_hex} -> {res.replacement_bytes_hex} ({res.changed_byte_count} B)")
@@ -95,6 +124,7 @@ def _print_minimal_patch(res: PatchExecutionResult) -> None:
             f"  EXTRA       : {er['name']} @ {er['address']} (file off {er['file_offset']}, {er['size']} B, "
             f"SHA-256 {er['replacement_sha256'][:16]}...)"
         )
+    _print_cert_bypass(res.cert_bypass)
     passed = sum(1 for c in res.post_checks if c["passed"])
     print(f"  CHECKS      : {passed}/{len(res.post_checks)} PASSED")
     if not res.dry_run and res.output_path:
@@ -109,6 +139,7 @@ def _print_minimal_patch(res: PatchExecutionResult) -> None:
 def _print_ui_patch(res: UIPatchResult) -> None:
     print(f"  THEME       : {res.theme} | auto_menu={res.auto_boot_menu}")
     print(f"  UI CODE     : {res.code_bytes_used}/{res.code_bytes_available} B in-place (zero size growth)")
+    _print_cert_bypass(res.cert_bypass)
     passed = sum(1 for c in res.verification_checks if c["passed"])
     print(f"  CHECKS      : {passed}/{len(res.verification_checks)} PASSED")
     if not res.dry_run and res.output_path:
@@ -129,6 +160,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--mode", choices=("vivid-ui", "minimal"), default=None, help="Patch mode (default: vivid-ui, or from lk.config)")
     parser.add_argument("--theme", choices=sorted(VIVID_THEMES.keys()), default=None, help="Vivid UI theme preset (default: neon)")
     parser.add_argument("--no-auto-menu", action="store_true", help="Keep hardware key trigger instead of auto-entering boot menu")
+    parser.add_argument(
+        "--cert-bypass",
+        choices=("auto", "override", "wrap", "off"),
+        default=None,
+        help=(
+            "Cert2 secure-boot hash bypass for the patched LK image "
+            "(default: auto -> override when cert2 certificate partitions exist; off disables)"
+        ),
+    )
     parser.add_argument("--config", help="Load & validate an existing kernel-style Kconfig file (e.g. lk.config)")
     parser.add_argument("--device", help="Device name used for the generated Kconfig filename and metadata (e.g. \"REALME C21\")")
     parser.add_argument(
@@ -200,8 +240,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if cert_parts:
         print(
             f"                  SECURITY: image contains signed certificate partitions ({', '.join(cert_parts)}); "
-            f"modifying lk invalidates the OEM signature on Verified-Boot-enforced hardware"
+            f"a cert2 hash bypass is applied to the patched partition by default (--cert-bypass auto|override|wrap|off)"
         )
+    print(f"                  CERT2: {summarize_certificates(session.loaded.raw_bytes)}")
 
     if args.disasm:
         _print_disasm(session, int(args.disasm, 0))
@@ -233,6 +274,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg["CONFIG_PATCH_UI_THEME"] = args.theme
         if args.no_auto_menu:
             cfg["CONFIG_PATCH_AUTO_BOOT_MENU"] = False
+        if args.cert_bypass is not None:
+            cfg["CONFIG_PATCH_CERT_BYPASS"] = args.cert_bypass
+        elif "CONFIG_PATCH_CERT_BYPASS" not in cfg:
+            cfg["CONFIG_PATCH_CERT_BYPASS"] = "auto"
         if str(cfg.get("CONFIG_PATCH_STRATEGY", "")) == "MODERN_TEXT_BOOT_MENU":
             cfg_mode = str(cfg.get("CONFIG_PATCH_MODE", "vivid-ui")).lower()
             cfg_theme = str(cfg.get("CONFIG_PATCH_UI_THEME", "neon")).lower()
@@ -241,6 +286,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         desired_mode = args.mode or "vivid-ui"
         desired_theme = args.theme or "neon"
+        desired_cert_bypass = args.cert_bypass or "auto"
         plan = plan_boot_menu_integration(session, patch_mode=desired_mode, ui_theme=desired_theme)
         cfg = generate_kconfig(
             session=session,
@@ -249,10 +295,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             ui_theme=desired_theme,
             auto_boot_menu=(not args.no_auto_menu),
             device_identity=device,
+            cert_bypass_mode=desired_cert_bypass,
         )
         if save_target is None:
             save_target = device.config_filename
         cfg_path = save_kconfig(cfg, save_target)
+
+    try:
+        cert_bypass_mode = normalize_cert_bypass_mode(cfg.get("CONFIG_PATCH_CERT_BYPASS", "auto"))
+    except CertBypassError:
+        cert_bypass_mode = "auto"
 
     val = validate_kconfig_against_binary(cfg, session)
     cfg["CONFIG_PATCH_VERIFIED"] = val.valid
@@ -306,7 +358,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         out_bin = str(Path("output") / f"{stem}_{suffix}.bin")
 
     action_lbl = "DRY-RUN" if args.dry_run else "PATCH"
-    print(f"  [4/5] {action_lbl:<9} mode={patch_mode} | theme={theme_name} | auto_menu={auto_menu}")
+    print(
+        f"  [4/5] {action_lbl:<9} mode={patch_mode} | theme={theme_name} | auto_menu={auto_menu} "
+        f"| cert_bypass={cert_bypass_mode}"
+    )
 
     strategy = str(cfg.get("CONFIG_PATCH_STRATEGY", ""))
     legacy_vivid = patch_mode == "vivid-ui" and strategy != "MODERN_TEXT_BOOT_MENU"
@@ -318,6 +373,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             backup_dir=args.backup_dir,
             include_auto_menu_trigger=auto_menu,
             dry_run=args.dry_run,
+            cert_bypass_mode=cert_bypass_mode,
         )
         export_ui_patch_report_md(ui_res, str(rep_dir / "lk_patch_report.md"))
         print(f"  [5/5] VERIFY    {'STATIC VALIDATION PASSED' if ui_res.success else 'FAILED'} (hardware boot test required)")
@@ -331,6 +387,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_path=None if args.dry_run else out_bin,
         backup_dir=args.backup_dir,
         dry_run=args.dry_run,
+        cert_bypass_mode=cert_bypass_mode,
     )
     export_patch_report_md(pat_res, str(rep_dir / "lk_patch_report.md"))
     print(f"  [5/5] VERIFY    {'STATIC VALIDATION PASSED' if pat_res.success else 'FAILED'} (hardware boot test required)")
