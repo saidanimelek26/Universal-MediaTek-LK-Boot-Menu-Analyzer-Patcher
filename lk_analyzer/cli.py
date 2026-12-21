@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
+from .boot_warning import config_bool
 from .cert_bypass import (
     CertBypassError,
     normalize_cert_bypass_mode,
@@ -111,6 +112,15 @@ def _print_cert_bypass(cb: Optional[dict]) -> None:
         print(f"                {note}")
 
 
+def _print_boot_warning(bw: Optional[dict]) -> None:
+    if not bw:
+        return
+    print(
+        f"  ORANGE WARN : DISABLED @ {bw.get('address')} (file off {bw.get('file_offset')}, "
+        f"{bw.get('original_bytes')} -> {bw.get('replacement_bytes')})"
+    )
+
+
 def _print_minimal_patch(res: PatchExecutionResult) -> None:
     print(f"  PATCH SITE  : {_fmt_addr(res.integration_address)} (file off 0x{res.file_offset:x}, {res.isa.value if res.isa else 'UNKNOWN'})")
     print(f"  BYTES       : {res.original_bytes_hex} -> {res.replacement_bytes_hex} ({res.changed_byte_count} B)")
@@ -125,6 +135,7 @@ def _print_minimal_patch(res: PatchExecutionResult) -> None:
             f"  EXTRA       : {er['name']} @ {er['address']} (file off {er['file_offset']}, {er['size']} B, "
             f"SHA-256 {er['replacement_sha256'][:16]}...)"
         )
+    _print_boot_warning(res.boot_warning)
     _print_cert_bypass(res.cert_bypass)
     passed = sum(1 for c in res.post_checks if c["passed"])
     print(f"  CHECKS      : {passed}/{len(res.post_checks)} PASSED")
@@ -140,6 +151,7 @@ def _print_minimal_patch(res: PatchExecutionResult) -> None:
 def _print_ui_patch(res: UIPatchResult) -> None:
     print(f"  THEME       : {res.theme} | auto_menu={res.auto_boot_menu}")
     print(f"  UI CODE     : {res.code_bytes_used}/{res.code_bytes_available} B in-place (zero size growth)")
+    _print_boot_warning(res.boot_warning)
     _print_cert_bypass(res.cert_bypass)
     passed = sum(1 for c in res.verification_checks if c["passed"])
     print(f"  CHECKS      : {passed}/{len(res.verification_checks)} PASSED")
@@ -161,6 +173,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--mode", choices=("vivid-ui", "minimal"), default=None, help="Patch mode (default: vivid-ui, or from lk.config)")
     parser.add_argument("--theme", choices=sorted(VIVID_THEMES.keys()), default=None, help=f"UI theme preset (default: {DEFAULT_THEME})")
     parser.add_argument("--no-auto-menu", action="store_true", help="Keep hardware key trigger instead of auto-entering boot menu")
+    parser.add_argument(
+        "--disable-orange-warning",
+        action="store_true",
+        help="Explicitly disable only the orange-state unlocked bootloader warning screen (off by default; does not change verified-boot state reported to Android)",
+    )
     parser.add_argument(
         "--cert-bypass",
         choices=("auto", "override", "wrap", "off"),
@@ -275,6 +292,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg["CONFIG_PATCH_UI_THEME"] = args.theme
         if args.no_auto_menu:
             cfg["CONFIG_PATCH_AUTO_BOOT_MENU"] = False
+        if args.disable_orange_warning:
+            cfg["CONFIG_PATCH_DISABLE_ORANGE_WARNING"] = True
+        elif "CONFIG_PATCH_DISABLE_ORANGE_WARNING" not in cfg:
+            cfg["CONFIG_PATCH_DISABLE_ORANGE_WARNING"] = False
         if args.cert_bypass is not None:
             cfg["CONFIG_PATCH_CERT_BYPASS"] = args.cert_bypass
         elif "CONFIG_PATCH_CERT_BYPASS" not in cfg:
@@ -297,6 +318,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             auto_boot_menu=(not args.no_auto_menu),
             device_identity=device,
             cert_bypass_mode=desired_cert_bypass,
+            disable_orange_warning=bool(args.disable_orange_warning),
         )
         if save_target is None:
             save_target = device.config_filename
@@ -306,6 +328,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         cert_bypass_mode = normalize_cert_bypass_mode(cfg.get("CONFIG_PATCH_CERT_BYPASS", "auto"))
     except CertBypassError:
         cert_bypass_mode = "auto"
+    disable_orange_warning = bool(args.disable_orange_warning) or config_bool(
+        cfg.get("CONFIG_PATCH_DISABLE_ORANGE_WARNING", False)
+    )
 
     val = validate_kconfig_against_binary(cfg, session)
     cfg["CONFIG_PATCH_VERIFIED"] = val.valid
@@ -361,7 +386,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     action_lbl = "DRY-RUN" if args.dry_run else "PATCH"
     print(
         f"  [4/5] {action_lbl:<9} mode={patch_mode} | theme={theme_name} | auto_menu={auto_menu} "
-        f"| cert_bypass={cert_bypass_mode}"
+        f"| cert_bypass={cert_bypass_mode} | orange_warning={'disabled' if disable_orange_warning else 'enabled'}"
     )
 
     strategy = str(cfg.get("CONFIG_PATCH_STRATEGY", ""))
@@ -375,6 +400,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             include_auto_menu_trigger=auto_menu,
             dry_run=args.dry_run,
             cert_bypass_mode=cert_bypass_mode,
+            disable_orange_warning=bool(disable_orange_warning),
+            warning_config=cfg,
         )
         export_ui_patch_report_md(ui_res, str(rep_dir / "lk_patch_report.md"))
         print(f"  [5/5] VERIFY    {'STATIC VALIDATION PASSED' if ui_res.success else 'FAILED'} (hardware boot test required)")
@@ -389,6 +416,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         backup_dir=args.backup_dir,
         dry_run=args.dry_run,
         cert_bypass_mode=cert_bypass_mode,
+        disable_orange_warning=bool(disable_orange_warning),
     )
     export_patch_report_md(pat_res, str(rep_dir / "lk_patch_report.md"))
     print(f"  [5/5] VERIFY    {'STATIC VALIDATION PASSED' if pat_res.success else 'FAILED'} (hardware boot test required)")

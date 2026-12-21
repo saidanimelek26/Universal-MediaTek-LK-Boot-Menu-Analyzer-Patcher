@@ -6,6 +6,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .boot_warning import (
+    ORANGE_WARNING_REPLACEMENT,
+    ORANGE_WARNING_SIZE,
+    config_bool,
+    discover_orange_state_warning_patch,
+    orange_warning_config_from_patch,
+)
 from .cert_bypass import CertBypassError, normalize_cert_bypass_mode
 from .device_info import DeviceIdentity, detect_device_identity
 from .engine import AnalysisSession
@@ -126,6 +133,7 @@ def generate_kconfig(
     device_identity: Optional[DeviceIdentity] = None,
     device_name: Optional[str] = None,
     cert_bypass_mode: str = "auto",
+    disable_orange_warning: bool = False,
 ) -> Dict[str, Any]:
     r = session.report
     c = r.container
@@ -238,6 +246,7 @@ def generate_kconfig(
         "CONFIG_PATCH_UI_THEME": ui_theme,
         "CONFIG_PATCH_AUTO_BOOT_MENU": auto_boot_menu,
         "CONFIG_PATCH_CERT_BYPASS": cert_bypass_mode,
+        "CONFIG_PATCH_DISABLE_ORANGE_WARNING": bool(disable_orange_warning),
         "CONFIG_PATCH_STRATEGY": plan.strategy,
         "CONFIG_PATCH_INTEGRATION_ADDR": _hex(plan.integration_address),
         "CONFIG_PATCH_FILE_OFFSET": f"0x{plan.integration_file_offset:x}" if plan.integration_file_offset is not None else None,
@@ -250,6 +259,10 @@ def generate_kconfig(
     }
     if plan.extra_patches:
         _set_extra_patch_config(cfg, plan.extra_patches)
+    if disable_orange_warning:
+        warning_patch, _warning_error = discover_orange_state_warning_patch(session)
+        if warning_patch is not None:
+            cfg.update(orange_warning_config_from_patch(warning_patch))
     return cfg
 
 
@@ -340,6 +353,13 @@ def format_kconfig(cfg: Dict[str, Any]) -> str:
             ("CONFIG_PATCH_UI_THEME", False),
             ("CONFIG_PATCH_AUTO_BOOT_MENU", False),
             ("CONFIG_PATCH_CERT_BYPASS", False),
+            ("CONFIG_PATCH_DISABLE_ORANGE_WARNING", False),
+            ("CONFIG_PATCH_ORANGE_WARNING_ADDR", True),
+            ("CONFIG_PATCH_ORANGE_WARNING_FILE_OFFSET", True),
+            ("CONFIG_PATCH_ORANGE_WARNING_SIZE", False),
+            ("CONFIG_PATCH_ORANGE_WARNING_ORIGINAL_SHA256", False),
+            ("CONFIG_PATCH_ORANGE_WARNING_REPLACEMENT_BYTES", False),
+            ("CONFIG_PATCH_ORANGE_WARNING_REPLACEMENT_SHA256", False),
             ("CONFIG_PATCH_STRATEGY", False),
             ("CONFIG_PATCH_INTEGRATION_ADDR", True),
             ("CONFIG_PATCH_FILE_OFFSET", True),
@@ -748,6 +768,79 @@ def validate_kconfig_against_binary(
                 "note": extra_note,
             }
         )
+
+    if config_bool(cfg.get("CONFIG_PATCH_DISABLE_ORANGE_WARNING", False)):
+        warning_status = "OK"
+        warning_note = ""
+        warning_addr = parse_hex_or_int(cfg.get("CONFIG_PATCH_ORANGE_WARNING_ADDR"))
+        if warning_addr is None:
+            warning_patch, warning_error = discover_orange_state_warning_patch(session)
+            if warning_patch is None:
+                res.errors.append(f"CONFIG_PATCH_DISABLE_ORANGE_WARNING requested but could not be applied: {warning_error}")
+                warning_status = "INVALID"
+                warning_note = str(warning_error)
+            else:
+                warning_addr = warning_patch.address
+                warning_note = f"{warning_patch.function_name}; {', '.join(warning_patch.evidence)}"
+                if any(warning_addr < hi and lo < warning_addr + warning_patch.size for lo, hi in occupied_ranges):
+                    res.errors.append("CONFIG_PATCH_ORANGE_WARNING region overlaps another patch region.")
+                    warning_status = "INVALID"
+        else:
+            warning_size = parse_hex_or_int(cfg.get("CONFIG_PATCH_ORANGE_WARNING_SIZE"))
+            warning_foff = parse_hex_or_int(cfg.get("CONFIG_PATCH_ORANGE_WARNING_FILE_OFFSET"))
+            warning_orig_hash = cfg.get("CONFIG_PATCH_ORANGE_WARNING_ORIGINAL_SHA256")
+            warning_repl_hex = cfg.get("CONFIG_PATCH_ORANGE_WARNING_REPLACEMENT_BYTES")
+            warning_repl_hash = cfg.get("CONFIG_PATCH_ORANGE_WARNING_REPLACEMENT_SHA256")
+            warning_fn = r.functions.get(warning_addr)
+            if warning_fn is None or warning_fn.isa != InstructionSet.THUMB:
+                res.errors.append(f"CONFIG_PATCH_ORANGE_WARNING_ADDR 0x{warning_addr:08x} is not a verified Thumb function entry.")
+                warning_status = "INVALID"
+            if warning_size != ORANGE_WARNING_SIZE:
+                res.errors.append(f"CONFIG_PATCH_ORANGE_WARNING_SIZE must be {ORANGE_WARNING_SIZE} B.")
+                warning_status = "INVALID"
+            expected_foff = addr_space.va_to_file_offset(warning_addr)
+            if expected_foff is None:
+                res.errors.append(f"CONFIG_PATCH_ORANGE_WARNING_ADDR 0x{warning_addr:08x} has no valid file offset.")
+                warning_status = "INVALID"
+            elif warning_foff is not None and warning_foff != expected_foff:
+                res.errors.append(
+                    f"CONFIG_PATCH_ORANGE_WARNING_FILE_OFFSET mismatch: config=0x{warning_foff:x}, expected=0x{expected_foff:x}."
+                )
+                warning_status = "INVALID"
+            if warning_size is not None and warning_size > 0:
+                if any(warning_addr < hi and lo < warning_addr + warning_size for lo, hi in occupied_ranges):
+                    res.errors.append("CONFIG_PATCH_ORANGE_WARNING region overlaps another patch region.")
+                    warning_status = "INVALID"
+            if warning_status == "OK":
+                orig_warning = addr_space.read_bytes(warning_addr, ORANGE_WARNING_SIZE)
+                if orig_warning is None:
+                    res.errors.append("Cannot read orange state warning function entry bytes.")
+                    warning_status = "INVALID"
+                else:
+                    if not isinstance(warning_orig_hash, str) or hashlib.sha256(orig_warning).hexdigest().lower() != warning_orig_hash.lower():
+                        res.errors.append("CONFIG_PATCH_ORANGE_WARNING_ORIGINAL_SHA256 does not match the target function entry.")
+                        warning_status = "INVALID"
+                    try:
+                        warning_repl = bytes.fromhex(str(warning_repl_hex).replace(" ", "")) if isinstance(warning_repl_hex, str) else b""
+                    except ValueError:
+                        warning_repl = b""
+                    if warning_repl != ORANGE_WARNING_REPLACEMENT:
+                        res.errors.append("CONFIG_PATCH_ORANGE_WARNING_REPLACEMENT_BYTES must be the verified return-zero Thumb stub.")
+                        warning_status = "INVALID"
+                    elif not isinstance(warning_repl_hash, str) or hashlib.sha256(warning_repl).hexdigest().lower() != warning_repl_hash.lower():
+                        res.errors.append("CONFIG_PATCH_ORANGE_WARNING_REPLACEMENT_SHA256 does not match replacement bytes.")
+                        warning_status = "INVALID"
+                    if warning_status == "OK" and warning_fn is not None:
+                        warning_note = f"{warning_fn.name}; return-zero stub at function entry"
+        if warning_addr is not None:
+            res.checked_addresses.append(
+                {
+                    "field": "CONFIG_PATCH_ORANGE_WARNING_ADDR",
+                    "address": f"0x{warning_addr:08x}",
+                    "status": warning_status,
+                    "note": warning_note,
+                }
+            )
 
     res.valid = len(res.errors) == 0
     return res

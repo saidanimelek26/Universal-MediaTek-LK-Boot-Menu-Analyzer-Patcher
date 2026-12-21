@@ -44,6 +44,10 @@ python main.py lk.bin --cert-bypass override
 python main.py lk.bin --cert-bypass wrap
 python main.py lk.bin --cert-bypass off
 
+# Optional: explicitly suppress only the orange-state unlocked bootloader warning screen
+# (off by default; the generated config records CONFIG_PATCH_DISABLE_ORANGE_WARNING=y only on invocation)
+python main.py lk.bin --cert-bypass override --disable-orange-warning
+
 # Extra terminal tools
 python main.py --themes
 python main.py lk.bin --disasm 0x81e13f60
@@ -73,6 +77,12 @@ If the original image ends with trailing zero padding (common for partition dump
 The cert2 implementation in `lk_analyzer/cert_bypass.py` is dependency-free (standard library only) and follows the on-disk semantics of [lk-unlock](https://github.com/georgiynesterov/lk-unlock), [liblk](https://github.com/R0rt1z2/liblk) and [lkpatcher](https://github.com/R0rt1z2/lkpatcher/).
 
 > **Warning:** The bypass relies on Preloader verification weaknesses and only works on devices affected by them. Static validation cannot replace a real hardware test: keep a verified backup (the tool creates one automatically) and make sure you can restore the device before flashing a modified LK. Only modify devices you own.
+
+## Optional Orange-State Warning Suppression
+
+The unlocked-bootloader warning shown before Android (orange verified-boot state) is **not** disabled automatically. It is patched only when explicitly requested with `--disable-orange-warning`, or by setting `CONFIG_PATCH_DISABLE_ORANGE_WARNING=y` in the Kconfig and re-running with that config. When requested, the tool verifies the orange-state warning function from its identifying strings, records its address and byte hashes in the generated config, and replaces only its entry with a return-zero Thumb stub before the normal cert2 bypass step. The patch aborts if the warning function cannot be verified unambiguously or would overlap another patch region.
+
+This hides only the orange-state warning screen. It does not change the `androidboot.verifiedbootstate=orange` value passed to Android, and it does not disable yellow, red, or dm-verity corruption warnings.
 
 ## License
 

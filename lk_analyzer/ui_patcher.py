@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .boot_warning import config_bool, resolve_orange_warning_patch
 from .cert_bypass import try_apply_cert_bypass
 from .engine import AnalysisSession
 from .integration_planner import plan_boot_menu_integration
@@ -100,6 +101,7 @@ class UIPatchResult:
     verification_stages: Dict[str, Any] = field(default_factory=dict)
     primitives: Optional[LKUIPrimitives] = None
     cert_bypass: Optional[Dict[str, Any]] = None
+    boot_warning: Optional[Dict[str, Any]] = None
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     timestamp_utc: str = ""
@@ -125,6 +127,7 @@ class UIPatchResult:
             "verification_stages": self.verification_stages,
             "primitives": self.primitives.to_dict() if self.primitives else None,
             "cert_bypass": self.cert_bypass,
+            "boot_warning": self.boot_warning,
             "warnings": self.warnings,
             "errors": self.errors,
         }
@@ -702,6 +705,8 @@ def apply_vivid_ui_patch(
     include_auto_menu_trigger: bool = True,
     dry_run: bool = False,
     cert_bypass_mode: str = "auto",
+    disable_orange_warning: bool = False,
+    warning_config: Optional[Dict[str, Any]] = None,
 ) -> UIPatchResult:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     orig_path = Path(session.report.container.file_path).resolve()
@@ -821,6 +826,45 @@ def apply_vivid_ui_patch(
         )
         res.warnings.extend(plan.charging_warnings)
 
+    warning_patch = None
+    warning_enabled = bool(disable_orange_warning) or (
+        warning_config is not None and config_bool(warning_config.get("CONFIG_PATCH_DISABLE_ORANGE_WARNING", False))
+    )
+    if warning_enabled:
+        warning_patch, warning_error = resolve_orange_warning_patch(session, warning_config or {})
+        if warning_patch is None:
+            res.errors.append(
+                f"Orange state warning suppression requested but could not be applied: {warning_error}"
+            )
+            return res
+        wfoff = warning_patch.file_offset
+        if orig_raw[wfoff : wfoff + warning_patch.size] != warning_patch.original_bytes:
+            res.errors.append("Raw file bytes do not match the verified orange state warning function entry.")
+            return res
+        occupied = []
+        for region in regions_patched:
+            try:
+                r_off = int(str(region.get("file_offset", "0x0")), 16)
+                r_size = int(region.get("size", 0))
+            except (TypeError, ValueError):
+                continue
+            if r_size > 0:
+                occupied.append((r_off, r_off + r_size))
+        if any(lo < wfoff + warning_patch.size and wfoff < hi for lo, hi in occupied):
+            res.errors.append("Orange state warning patch overlaps another patched region.")
+            return res
+        patched_buf[wfoff : wfoff + warning_patch.size] = warning_patch.replacement_bytes
+        res.boot_warning = warning_patch.to_dict()
+        regions_patched.append(
+            {
+                "region": "orange_state_warning (Disabled)",
+                "vaddr": f"0x{warning_patch.address:08x}",
+                "file_offset": f"0x{wfoff:x}",
+                "size": warning_patch.size,
+                "change": f"{warning_patch.original_bytes.hex()} -> {warning_patch.replacement_bytes.hex()}",
+            }
+        )
+
     pre_bypass_bytes = bytes(patched_buf)
 
     container = session.report.container
@@ -917,6 +961,26 @@ def apply_vivid_ui_patch(
             "detail": f"pixel_format={prim.pixel_format}, bpp={prim.bpp}",
         },
     ]
+    if warning_patch is not None:
+        wfoff = warning_patch.file_offset
+        warning_ok = pre_bypass_bytes[wfoff : wfoff + warning_patch.size] == warning_patch.replacement_bytes
+        warning_insns = session.disassembler.disasm_range(
+            warning_patch.replacement_bytes,
+            warning_patch.address,
+            InstructionSet.THUMB,
+            detail=False,
+        )
+        warning_ok = warning_ok and [i.mnemonic for i in warning_insns] == ["movs", "bx"]
+        checks.append(
+            {
+                "check": "orange_state_warning_disabled",
+                "passed": warning_ok,
+                "detail": (
+                    f"{warning_patch.function_name} @ 0x{warning_patch.address:08x} "
+                    f"({warning_patch.original_bytes.hex()} -> {warning_patch.replacement_bytes.hex()})"
+                ),
+            }
+        )
     if cb_res.applied:
         cert_changes = ", ".join(
             f"{e.partition} ({e.original_cert2_size}->{e.new_cert2_size} B)"

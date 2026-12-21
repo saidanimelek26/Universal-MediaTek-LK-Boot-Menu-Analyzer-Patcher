@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .boot_warning import config_bool, resolve_orange_warning_patch
 from .cert_bypass import try_apply_cert_bypass
 from .config_manager import (
     ConfigValidationResult,
@@ -43,6 +44,7 @@ class PatchExecutionResult:
     post_checks: List[Dict[str, Any]] = field(default_factory=list)
     verification_stages: Dict[str, Any] = field(default_factory=dict)
     cert_bypass: Optional[Dict[str, Any]] = None
+    boot_warning: Optional[Dict[str, Any]] = None
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     timestamp_utc: str = ""
@@ -82,6 +84,7 @@ class PatchExecutionResult:
             "post_checks": self.post_checks,
             "verification_stages": self.verification_stages,
             "cert_bypass": self.cert_bypass,
+            "boot_warning": self.boot_warning,
             "errors": self.errors,
             "warnings": self.warnings,
         }
@@ -139,6 +142,7 @@ def apply_safe_patch(
     backup_dir: Optional[str] = None,
     dry_run: bool = False,
     cert_bypass_mode: str = "auto",
+    disable_orange_warning: Optional[bool] = None,
 ) -> PatchExecutionResult:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     orig_path = Path(session.report.container.file_path).resolve()
@@ -283,6 +287,41 @@ def apply_safe_patch(
             }
         )
 
+    warning_enabled = (
+        config_bool(config.get("CONFIG_PATCH_DISABLE_ORANGE_WARNING", False))
+        if disable_orange_warning is None
+        else bool(disable_orange_warning)
+    )
+    warning_patch = None
+    if warning_enabled:
+        warning_patch, warning_error = resolve_orange_warning_patch(session, config)
+        if warning_patch is None:
+            res.errors.append(
+                f"Orange state warning suppression requested but could not be applied: {warning_error}"
+            )
+            return res
+        wfoff = warning_patch.file_offset
+        if orig_raw[wfoff : wfoff + warning_patch.size] != warning_patch.original_bytes:
+            res.errors.append("Raw file bytes do not match the verified orange state warning function entry.")
+            return res
+        overlap = any(lo < wfoff + warning_patch.size and wfoff < hi for lo, hi in allowed_ranges)
+        if overlap:
+            res.errors.append("Orange state warning patch overlaps another patched region.")
+            return res
+        patched_buf[wfoff : wfoff + warning_patch.size] = warning_patch.replacement_bytes
+        allowed_ranges.append((wfoff, wfoff + warning_patch.size))
+        res.boot_warning = warning_patch.to_dict()
+        res.extra_regions.append(
+            {
+                "name": "orange_state_warning_disable",
+                "address": f"0x{warning_patch.address:08x}",
+                "file_offset": f"0x{wfoff:x}",
+                "size": warning_patch.size,
+                "original_sha256": hashlib.sha256(warning_patch.original_bytes).hexdigest(),
+                "replacement_sha256": hashlib.sha256(warning_patch.replacement_bytes).hexdigest(),
+            }
+        )
+
     pre_bypass_bytes = bytes(patched_buf)
 
     container = session.report.container
@@ -384,6 +423,26 @@ def apply_safe_patch(
                 "passed": extra_ok,
                 "detail": ", ".join(
                     f"{er['name']} @ {er['address']} ({er['size']} B)" for er in res.extra_regions
+                ),
+            }
+        )
+    if warning_patch is not None:
+        wfoff = warning_patch.file_offset
+        warning_ok = pre_bypass_bytes[wfoff : wfoff + warning_patch.size] == warning_patch.replacement_bytes
+        warning_insns = session.disassembler.disasm_range(
+            warning_patch.replacement_bytes,
+            warning_patch.address,
+            InstructionSet.THUMB,
+            detail=False,
+        )
+        warning_ok = warning_ok and [i.mnemonic for i in warning_insns] == ["movs", "bx"]
+        post_checks.append(
+            {
+                "check": "orange_state_warning_disabled",
+                "passed": warning_ok,
+                "detail": (
+                    f"{warning_patch.function_name} @ 0x{warning_patch.address:08x} "
+                    f"({warning_patch.original_bytes.hex()} -> {warning_patch.replacement_bytes.hex()})"
                 ),
             }
         )
