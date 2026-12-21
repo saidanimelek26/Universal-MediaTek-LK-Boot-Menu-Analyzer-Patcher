@@ -99,20 +99,30 @@ class ModernTextMenuPrimitives:
     fastboot_value: int = 0x63
     recovery_value: int = 2
     normal_value: int = 0
+    fb_direct_text: bool = False
+    font_table_addr: Optional[int] = None
+    keymask_addr: Optional[int] = None
+    keymask_up_bit: Optional[int] = None
+    keymask_down_bit: Optional[int] = None
+    keymask_power_bit: Optional[int] = None
+    wrapper_call_addr: Optional[int] = None
+    display_backlight_level: int = 0x0FFF
     errors: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
     @property
     def vivid_ui_ready(self) -> bool:
-        return (
+        base_ok = (
             self.supported
             and self.pixel_format in ("ARGB8888", "XRGB8888")
             and self.bpp == 4
             and self.pgd_ptr_var is not None
-            and self.fgx_var is not None
-            and self.bgx_var is not None
-            and self.eorx_var is not None
         )
+        if not base_ok:
+            return False
+        if self.fb_direct_text:
+            return self.font_table_addr is not None and self.keymask_addr is not None
+        return self.fgx_var is not None and self.bgx_var is not None and self.eorx_var is not None
 
     def to_dict(self) -> Dict[str, Any]:
         def _h(v: Optional[int]) -> Optional[str]:
@@ -151,6 +161,13 @@ class ModernTextMenuPrimitives:
             "key_power_offset": self.key_power_offset,
             "delay_ms": _h(self.delay_ms_addr),
             "g_boot_mode": _h(self.g_boot_mode_addr),
+            "fb_direct_text": self.fb_direct_text,
+            "font_table": _h(self.font_table_addr),
+            "keymask": _h(self.keymask_addr),
+            "keymask_up_bit": self.keymask_up_bit,
+            "keymask_down_bit": self.keymask_down_bit,
+            "keymask_power_bit": self.keymask_power_bit,
+            "wrapper_call": _h(self.wrapper_call_addr),
             "mode_values": {
                 "normal": self.normal_value,
                 "recovery": self.recovery_value,
@@ -2040,11 +2057,222 @@ def _find_volume_key_directions(
     return None
 
 
+def _is_samsung_sboot(report: AnalysisReport) -> bool:
+    for se in report.strings:
+        if "samsung s-boot" in se.value.lower():
+            return True
+    return False
+
+
+def _find_samsung_font_table(addr_space: AddressSpace) -> Optional[int]:
+    glyph = bytes.fromhex("0000183c3c3c18181800181800000000")
+    payload = addr_space.payload
+    pos = payload.find(glyph)
+    while pos >= 0:
+        if pos >= 0x210:
+            base = pos - 0x210
+            base_va = addr_space.base_address + base
+            if addr_space.va_to_file_offset(base_va) is not None:
+                return base_va
+        pos = payload.find(glyph, pos + 1)
+    return None
+
+
+def _find_samsung_keymask_function(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    boot_select_va: Optional[int],
+) -> Optional[int]:
+    if boot_select_va is None or boot_select_va not in report.functions:
+        return None
+    bfn = report.functions[boot_select_va]
+    insns = _linear_thumb_insns(addr_space, disasm, boot_select_va, bfn.size)
+    seen: Set[int] = set()
+    for ins in insns:
+        if ins.mnemonic not in ("bl", "blx"):
+            continue
+        tgt = _branch_target(ins.op_str)
+        if tgt is None or tgt in seen or tgt not in report.functions:
+            continue
+        seen.add(tgt)
+        cfn = report.functions[tgt]
+        if cfn.isa != InstructionSet.THUMB or cfn.size > 0x200:
+            continue
+        cins = _linear_thumb_insns(addr_space, disasm, tgt, cfn.size)
+        if not cins:
+            continue
+        has_1001 = any(i.mnemonic == "movt" and "#0x1001" in i.op_str.lower() for i in cins)
+        has_tst = any(i.mnemonic == "tst" for i in cins)
+        has_lsl = any(i.mnemonic.startswith("lsl") for i in cins)
+        if has_1001 and has_tst and has_lsl:
+            return tgt
+    return None
+
+
+def discover_direct_menu_hook(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    boot_select_va: Optional[int] = None,
+    app_init_va: Optional[int] = None,
+    storage_va: Optional[int] = None,
+) -> Optional[ModernHookInfo]:
+    if not _is_samsung_sboot(report):
+        return None
+    role_map = {f.role: f for f in report.subsystem_findings}
+    if boot_select_va is None and "boot_mode_select" in role_map:
+        boot_select_va = role_map["boot_mode_select"].address
+    if app_init_va is None and "boot_app_init" in role_map:
+        app_init_va = role_map["boot_app_init"].address
+    if storage_va is None and "boot_linux_from_storage" in role_map:
+        storage_va = role_map["boot_linux_from_storage"].address
+    if app_init_va is None or app_init_va not in report.functions or storage_va is None:
+        return None
+    fn = report.functions[app_init_va]
+    insns = _linear_thumb_insns(addr_space, disasm, app_init_va, fn.size)
+    if not insns:
+        return None
+    has_fastboot_cmp = any(
+        i.mnemonic in ("cmp", "cmp.w") and i.op_str.replace(" ", "").lower().endswith(",#0x63")
+        for i in insns
+    )
+    if not has_fastboot_cmp:
+        return None
+    for ins in insns:
+        if ins.mnemonic not in ("bl", "blx") or ins.size != 4:
+            continue
+        if _branch_target(ins.op_str) != storage_va:
+            continue
+        raw = addr_space.read_bytes(ins.address, 4)
+        if raw is None or len(raw) != 4:
+            continue
+        return ModernHookInfo(
+            function_addr=app_init_va,
+            function_name=fn.name,
+            site_addr=ins.address,
+            original_bytes=raw,
+            original_instruction=f"{ins.mnemonic} {ins.op_str}".strip(),
+            target_addr=storage_va,
+            target_name="boot_linux_from_storage",
+            hook_kind="boot_app_init_storage_call",
+        )
+    return None
+
+
+def _discover_samsung_direct_primitives(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+) -> Optional[ModernTextMenuPrimitives]:
+    if not _is_samsung_sboot(report):
+        return None
+    role_map = {f.role: f for f in report.subsystem_findings}
+    boot_select_va = role_map["boot_mode_select"].address if "boot_mode_select" in role_map else None
+    app_init_va = role_map["boot_app_init"].address if "boot_app_init" in role_map else None
+    storage_va = role_map["boot_linux_from_storage"].address if "boot_linux_from_storage" in role_map else None
+    if boot_select_va is None or app_init_va is None or storage_va is None:
+        return None
+    hook = discover_direct_menu_hook(
+        report, addr_space, disasm, boot_select_va=boot_select_va, app_init_va=app_init_va, storage_va=storage_va
+    )
+    if hook is None:
+        return None
+    bm = discover_modern_boot_mode_variable(
+        report, addr_space, disasm, boot_select_va=boot_select_va, app_init_va=app_init_va, storage_loader_va=storage_va
+    )
+    if bm is None or bm.variable_address is None:
+        return None
+    printf_addr, clear_addr, cursor_addr = _find_video_primitives(report, addr_space, disasm)
+    if clear_addr is None or clear_addr not in report.functions:
+        return None
+    fb_info_ptr_var = None
+    cins = _linear_thumb_insns(addr_space, disasm, clear_addr, report.functions[clear_addr].size)
+    for _ia, tgt in _resolve_pc_relative_globals(addr_space, cins):
+        if check_bss_range(report, tgt):
+            fb_info_ptr_var = tgt
+            break
+    if fb_info_ptr_var is None:
+        return None
+    font_va = _find_samsung_font_table(addr_space)
+    if font_va is None:
+        return None
+    keymask_va = _find_samsung_keymask_function(report, addr_space, disasm, boot_select_va)
+    if keymask_va is None:
+        return None
+    wdt_restart = _find_wdt_restart_function(report, addr_space, disasm)
+    if wdt_restart is None:
+        return None
+    wdt_disable, _wdt_mode_guess = _find_wdt_disable_function(report, addr_space, disasm)
+    delay_va = _find_delay_ms_function(
+        report, addr_space, disasm, boot_select_va, role_map["key_detect"].address if "key_detect" in role_map else None
+    )
+    if delay_va is None:
+        return None
+    prim = ModernTextMenuPrimitives()
+    prim.supported = True
+    prim.hook = hook
+    prim.boot_select_va = boot_select_va
+    prim.boot_select_name = role_map["boot_mode_select"].function_name
+    prim.boot_app_init_va = app_init_va
+    prim.storage_loader_va = storage_va
+    prim.video_printf_addr = printf_addr
+    prim.video_clear_addr = clear_addr
+    prim.video_set_cursor_addr = cursor_addr
+    prim.backlight_on_addr = None
+    prim.mt_disp_update_addr = None
+    if cins and cins[-1].mnemonic in ("b", "b.w"):
+        tail_tgt = _branch_target(cins[-1].op_str)
+        if tail_tgt is not None and tail_tgt != clear_addr:
+            prim.mt_disp_update_addr = tail_tgt
+    prim.display_set_backlight_addr = _find_display_set_backlight(report, addr_space, disasm)
+    prim.wdt_restart_addr = wdt_restart
+    prim.wdt_disable_addr = wdt_disable
+    prim.wdt_mode_reg = 0x10007000
+    prim.pgd_ptr_var = fb_info_ptr_var
+    prim.fgx_var = None
+    prim.bgx_var = None
+    prim.eorx_var = None
+    prim.pixel_format = "ARGB8888"
+    prim.bpp = 4
+    prim.cursor_is_pixel_xy = True
+    prim.cursor_is_row_col = False
+    prim.text_font_scale = 2
+    prim.key_detect_addr = role_map["key_detect"].address if "key_detect" in role_map else None
+    prim.key_struct_addr = None
+    prim.key_up_offset = None
+    prim.key_down_offset = None
+    prim.key_power_offset = None
+    prim.delay_ms_addr = delay_va
+    prim.g_boot_mode_addr = bm.variable_address
+    prim.fastboot_value = 0x63
+    prim.recovery_value = 2
+    prim.normal_value = 0
+    prim.fb_direct_text = True
+    prim.font_table_addr = font_va
+    prim.keymask_addr = keymask_va
+    prim.keymask_up_bit = 2
+    prim.keymask_down_bit = 1
+    prim.keymask_power_bit = 8
+    prim.wrapper_call_addr = storage_va
+    prim.display_backlight_level = 0x03FF
+    prim.notes.append(
+        f"Samsung S-Boot direct framebuffer profile: fb_info ptr var 0x{fb_info_ptr_var:08x}, font 0x{font_va:08x}, keymask 0x{keymask_va:08x}."
+    )
+    prim.notes.append(
+        f"Boot hook at 0x{hook.site_addr:08x} wraps the boot_linux_from_storage call; menu runs only when g_boot_mode is NORMAL."
+    )
+    return prim
+
+
 def discover_modern_text_menu_primitives(
     report: AnalysisReport,
     addr_space: AddressSpace,
     disasm: DisassemblerBackend,
 ) -> ModernTextMenuPrimitives:
+    direct = _discover_samsung_direct_primitives(report, addr_space, disasm)
+    if direct is not None and direct.supported:
+        return direct
     prim = ModernTextMenuPrimitives()
     role_map = {f.role: f for f in report.subsystem_findings}
     boot_select_va = role_map["boot_mode_select"].address if "boot_mode_select" in role_map else None
@@ -2607,25 +2835,36 @@ def _build_vivid_argb8888_payload(
     data_va: Optional[int] = None,
     split_parts: bool = False,
 ) -> Any:
-    assert prim.video_printf_addr is not None
-    assert prim.video_set_cursor_addr is not None
+    direct = prim.fb_direct_text
     assert prim.wdt_restart_addr is not None
     assert prim.delay_ms_addr is not None
-    assert prim.key_detect_addr is not None
-    assert prim.key_struct_addr is not None
-    assert prim.key_up_offset is not None
-    assert prim.key_down_offset is not None
     assert prim.g_boot_mode_addr is not None
     assert prim.pgd_ptr_var is not None
-    assert prim.fgx_var is not None
-    assert prim.bgx_var is not None
-    assert prim.eorx_var is not None
+    if direct:
+        assert prim.font_table_addr is not None
+        assert prim.keymask_addr is not None
+        assert prim.keymask_up_bit is not None
+        assert prim.keymask_down_bit is not None
+        assert prim.keymask_power_bit is not None
+    else:
+        assert prim.video_printf_addr is not None
+        assert prim.video_set_cursor_addr is not None
+        assert prim.key_detect_addr is not None
+        assert prim.key_struct_addr is not None
+        assert prim.key_up_offset is not None
+        assert prim.key_down_offset is not None
+        assert prim.fgx_var is not None
+        assert prim.bgx_var is not None
+        assert prim.eorx_var is not None
 
     pal = SUNSET_ARCADE
     scale = prim.text_font_scale if prim.text_font_scale in (1, 2, 3, 4) else 2
     cw = 8 * scale
     gh = 16 * scale
     pwr_off = prim.key_power_offset if prim.key_power_offset is not None else prim.key_up_offset
+    key_down_val = prim.keymask_down_bit if direct else prim.key_down_offset
+    key_up_val = prim.keymask_up_bit if direct else prim.key_up_offset
+    pwr_val = prim.keymask_power_bit if direct else pwr_off
 
     credit_text = b"DEVELOPED BY MELEK SAIDANI"
     title_text = b"B  O  O  T    M  E  N  U"
@@ -2723,16 +2962,30 @@ def _build_vivid_argb8888_payload(
         b.b_w_label(label)
         b.label(skip)
 
-    def key_check(offset: int, pressed_label: str) -> None:
+    def key_check(value: int, pressed_label: str) -> None:
         skip_counter[0] += 1
         skip = f"__kc_{skip_counter[0]}"
-        b.ldrh_imm(0, 4, offset)
+        if direct:
+            b.bl_abs(prim.keymask_addr)
+            b.movs_imm(2, value)
+            b.and_w_reg(0, 0, 2)
+            b.cmp_imm(0, 0)
+            far_bcc(1, pressed_label)
+            return
+        b.ldrh_imm(0, 4, value)
         b.cmp_imm(0, 0)
         b.bcc_label(0, skip)
         b.bl_abs(prim.key_detect_addr)
         b.cmp_imm(0, 0)
         far_bcc(1, pressed_label)
         b.label(skip)
+
+    if prim.wrapper_call_addr is not None:
+        b.push16(0x10, lr=True)
+        b.bl_label("payload_main")
+        b.bl_abs(prim.wrapper_call_addr)
+        b.pop16(0x10, pc=True)
+        b.label("payload_main")
 
     b.push_w(0x4FF8)
 
@@ -2753,7 +3006,8 @@ def _build_vivid_argb8888_payload(
         b.bl_abs(prim.wdt_disable_addr)
     b.bl_abs(prim.wdt_restart_addr)
 
-    b.mov32(4, prim.key_struct_addr)
+    if not direct:
+        b.mov32(4, prim.key_struct_addr)
     b.mov32(3, prim.pgd_ptr_var)
     b.ldr_imm(8, 3, 0)
     b.ldr_imm(10, 8, 0x38)
@@ -2771,22 +3025,29 @@ def _build_vivid_argb8888_payload(
     b.bl_label("draw_header")
     b.bl_label("draw_timer")
     b.bl_label("draw_cards")
+    if direct and prim.mt_disp_update_addr is not None:
+        b.bl_abs(prim.mt_disp_update_addr)
 
     if prim.backlight_on_addr is not None:
         b.movs_imm(0, 0xFF)
         b.bl_abs(prim.backlight_on_addr)
     if prim.display_set_backlight_addr is not None:
-        b.movw(0, 0x0FFF)
+        lvl = prim.display_backlight_level
+        if lvl <= 0xFF:
+            b.movs_imm(0, lvl)
+        else:
+            b.movw(0, lvl & 0xFFFF)
         b.bl_abs(prim.display_set_backlight_addr)
 
-    b.movs_imm(0, 0)
-    b.bl_abs(prim.key_detect_addr)
+    if not direct:
+        b.movs_imm(0, 0)
+        b.bl_abs(prim.key_detect_addr)
 
     b.label("wait_init_rel")
     b.bl_abs(prim.wdt_restart_addr)
-    key_check(prim.key_down_offset, "wait_init_delay")
-    key_check(pwr_off, "wait_init_delay")
-    key_check(prim.key_up_offset, "wait_init_delay")
+    key_check(key_down_val, "wait_init_delay")
+    key_check(pwr_val, "wait_init_delay")
+    key_check(key_up_val, "wait_init_delay")
     b.b_w_label("poll_loop")
     b.label("wait_init_delay")
     b.movs_imm(0, 20)
@@ -2795,9 +3056,9 @@ def _build_vivid_argb8888_payload(
 
     b.label("poll_loop")
     b.bl_abs(prim.wdt_restart_addr)
-    key_check(prim.key_down_offset, "nav_rel")
-    key_check(pwr_off, "ok_rel")
-    key_check(prim.key_up_offset, "up_rel")
+    key_check(key_down_val, "nav_rel")
+    key_check(pwr_val, "ok_rel")
+    key_check(key_up_val, "up_rel")
     b.cmp_imm(6, 0)
     far_bcc(0, "poll_delay")
     b.movs_imm(0, 50)
@@ -2809,6 +3070,8 @@ def _build_vivid_argb8888_payload(
     b.subs_imm(6, 1)
     far_bcc(0, "auto_boot")
     b.bl_label("draw_timer")
+    if direct and prim.mt_disp_update_addr is not None:
+        b.bl_abs(prim.mt_disp_update_addr)
     b.b_w_label("poll_loop")
 
     b.label("poll_delay")
@@ -2820,8 +3083,13 @@ def _build_vivid_argb8888_payload(
     b.bl_abs(prim.wdt_restart_addr)
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
-    b.ldrh_imm(0, 4, prim.key_down_offset)
-    b.bl_abs(prim.key_detect_addr)
+    if direct:
+        b.bl_abs(prim.keymask_addr)
+        b.movs_imm(2, prim.keymask_down_bit)
+        b.and_w_reg(0, 0, 2)
+    else:
+        b.ldrh_imm(0, 4, prim.key_down_offset)
+        b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     far_bcc(1, "nav_rel")
     b.movs_imm(6, 0)
@@ -2833,14 +3101,21 @@ def _build_vivid_argb8888_payload(
     b.movs_imm(5, 0)
     b.label("nav_ok")
     b.bl_label("draw_cards")
+    if direct and prim.mt_disp_update_addr is not None:
+        b.bl_abs(prim.mt_disp_update_addr)
     b.b_w_label("poll_loop")
 
     b.label("up_rel")
     b.bl_abs(prim.wdt_restart_addr)
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
-    b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.bl_abs(prim.key_detect_addr)
+    if direct:
+        b.bl_abs(prim.keymask_addr)
+        b.movs_imm(2, prim.keymask_up_bit)
+        b.and_w_reg(0, 0, 2)
+    else:
+        b.ldrh_imm(0, 4, prim.key_up_offset)
+        b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     far_bcc(1, "up_rel")
     b.movs_imm(6, 0)
@@ -2854,14 +3129,21 @@ def _build_vivid_argb8888_payload(
     b.subs_imm(5, 1)
     b.label("up_apply")
     b.bl_label("draw_cards")
+    if direct and prim.mt_disp_update_addr is not None:
+        b.bl_abs(prim.mt_disp_update_addr)
     b.b_w_label("poll_loop")
 
     b.label("ok_rel")
     b.bl_abs(prim.wdt_restart_addr)
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
-    b.ldrh_imm(0, 4, pwr_off)
-    b.bl_abs(prim.key_detect_addr)
+    if direct:
+        b.bl_abs(prim.keymask_addr)
+        b.movs_imm(2, prim.keymask_power_bit)
+        b.and_w_reg(0, 0, 2)
+    else:
+        b.ldrh_imm(0, 4, pwr_off)
+        b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
     far_bcc(1, "ok_rel")
     b.b_w_label("confirm_go")
@@ -2905,14 +3187,17 @@ def _build_vivid_argb8888_payload(
     b.lsrs_imm(0, 0, 1)
     b.adds_imm(0, gh // 2 + 24)
     b.bl_label("draw_stripe")
+    if direct and prim.mt_disp_update_addr is not None:
+        b.bl_abs(prim.mt_disp_update_addr)
     b.mov32_label(1, "tbl_modes")
     b.ldrb_reg(2, 1, 5)
     b.mov32(3, prim.g_boot_mode_addr)
     b.str_imm(2, 3, 0)
     b.bl_abs(prim.wdt_restart_addr)
-    b.mov32(0, 0xFFFFFFFF)
-    b.mov32(1, 0xFF000000)
-    b.bl_label("set_color")
+    if not direct:
+        b.mov32(0, 0xFFFFFFFF)
+        b.mov32(1, 0xFF000000)
+        b.bl_label("set_color")
     if prim.wdt_mode_reg is not None:
         b.ldr_sp_imm(3, 0)
         b.mov32(2, 0x00FFFFFF)
@@ -3408,69 +3693,147 @@ def _build_vivid_argb8888_payload(
     b.pop16(0xF0, pc=True)
 
     b.label("draw_text")
-    b.push16(0x70, lr=True)
-    b.mov_reg(4, 0)
-    b.mov_reg(5, 1)
-    b.mov_reg(6, 2)
-    b.mov_reg(0, 3)
-    b.mov_reg(1, 12)
-    b.bl_label("set_color")
-    if prim.cursor_is_pixel_xy:
-        b.mov_reg(0, 4)
-        b.mov_reg(1, 5)
+    if direct:
+        b.push16(0xF0, lr=True)
+        b.sub_sp_imm(32)
+        b.mov_reg(4, 0)
+        b.mov_reg(5, 1)
+        b.mov_reg(6, 2)
+        b.mov_reg(7, 3)
+        b.mov_reg(0, 12)
+        b.str_sp_imm(0, 8)
+        b.label("dt_char_loop")
+        b.ldrb_imm(0, 6, 0)
+        b.adds_imm(6, 1)
+        b.cmp_imm(0, 0)
+        far_bcc(0, "dt_done")
+        b.str_sp_imm(0, 16)
+        b.ldr_sp_imm(0, 8)
+        b.mov_reg(12, 0)
+        b.mov_reg(0, 5)
+        b.mov32(1, gh)
+        b.mov_reg(2, 4)
+        b.mov32(3, cw)
+        b.bl_label("fill_box")
+        b.ldr_sp_imm(0, 16)
+        b.lsls_imm(0, 0, 4)
+        b.mov32(1, prim.font_table_addr)
+        b.adds_reg(1, 1, 0)
+        b.str_sp_imm(1, 0)
+        b.mov32(1, 16)
+        b.str_sp_imm(1, 12)
+        b.str_sp_imm(5, 4)
+        b.label("dt_row_loop")
+        b.ldr_sp_imm(0, 0)
+        b.ldrb_imm(1, 0, 0)
+        b.adds_imm(0, 1)
+        b.str_sp_imm(0, 0)
+        b.cmp_imm(1, 0)
+        far_bcc(0, "dt_row_next")
+        b.lsls_imm(1, 1, 24)
+        b.str_sp_imm(1, 16)
+        b.movs_imm(0, 0)
+        b.str_sp_imm(0, 20)
+        b.label("dt_bit_loop")
+        b.ldr_sp_imm(0, 16)
+        b.lsls_imm(0, 0, 1)
+        b.str_sp_imm(0, 16)
+        b.bcc_label(3, "dt_bit_zero")
+        b.ldr_sp_imm(0, 20)
+        if scale == 2:
+            b.lsls_imm(0, 0, 1)
+        elif scale != 1:
+            b.mov32(1, scale)
+            b.muls(0, 1)
+        b.adds_reg(0, 0, 4)
+        b.mov_reg(2, 0)
+        b.mov_reg(0, 5)
+        b.mov32(1, scale)
+        b.mov32(3, scale)
+        b.mov_reg(12, 7)
+        b.bl_label("fill_box")
+        b.label("dt_bit_zero")
+        b.ldr_sp_imm(0, 20)
+        b.adds_imm(0, 1)
+        b.str_sp_imm(0, 20)
+        b.cmp_imm(0, 8)
+        b.bcc_label(1, "dt_bit_loop")
+        b.label("dt_row_next")
+        b.adds_imm(5, scale)
+        b.ldr_sp_imm(0, 12)
+        b.subs_imm(0, 1)
+        b.str_sp_imm(0, 12)
+        b.bcc_label(1, "dt_row_loop")
+        b.ldr_sp_imm(5, 4)
+        b.adds_imm(4, cw)
+        b.b_w_label("dt_char_loop")
+        b.label("dt_done")
+        b.add_sp_imm(32)
+        b.pop16(0xF0, pc=True)
     else:
-        b.mov_reg(0, 4)
-        if scale == 3:
-            b.adds_imm(0, cw // 2)
-            b.mov32(2, 43691)
-            b.muls(0, 2)
-            b.lsrs_imm(0, 0, 20)
+        b.push16(0x70, lr=True)
+        b.mov_reg(4, 0)
+        b.mov_reg(5, 1)
+        b.mov_reg(6, 2)
+        b.mov_reg(0, 3)
+        b.mov_reg(1, 12)
+        b.bl_label("set_color")
+        if prim.cursor_is_pixel_xy:
+            b.mov_reg(0, 4)
+            b.mov_reg(1, 5)
         else:
-            col_shift = 3 if scale == 1 else 4 if scale == 2 else 5
-            b.adds_imm(0, cw // 2)
-            b.lsrs_imm(0, 0, col_shift)
-        b.mov_reg(1, 5)
-        if scale == 3:
-            b.adds_imm(1, gh // 2)
-            b.mov32(2, 43691)
-            b.muls(1, 2)
-            b.lsrs_imm(1, 1, 21)
-        else:
-            row_shift = 4 if scale == 1 else 5 if scale == 2 else 6
-            b.adds_imm(1, gh // 2)
-            b.lsrs_imm(1, 1, row_shift)
-        if prim.cursor_is_row_col:
-            b.mov_reg(2, 0)
-            b.mov_reg(0, 1)
-            b.mov_reg(1, 2)
-    b.bl_abs(prim.video_set_cursor_addr)
-    b.mov_reg(0, 6)
-    b.bl_abs(prim.video_printf_addr)
-    b.pop16(0x70, pc=True)
+            b.mov_reg(0, 4)
+            if scale == 3:
+                b.adds_imm(0, cw // 2)
+                b.mov32(2, 43691)
+                b.muls(0, 2)
+                b.lsrs_imm(0, 0, 20)
+            else:
+                col_shift = 3 if scale == 1 else 4 if scale == 2 else 5
+                b.adds_imm(0, cw // 2)
+                b.lsrs_imm(0, 0, col_shift)
+            b.mov_reg(1, 5)
+            if scale == 3:
+                b.adds_imm(1, gh // 2)
+                b.mov32(2, 43691)
+                b.muls(1, 2)
+                b.lsrs_imm(1, 1, 21)
+            else:
+                row_shift = 4 if scale == 1 else 5 if scale == 2 else 6
+                b.adds_imm(1, gh // 2)
+                b.lsrs_imm(1, 1, row_shift)
+            if prim.cursor_is_row_col:
+                b.mov_reg(2, 0)
+                b.mov_reg(0, 1)
+                b.mov_reg(1, 2)
+        b.bl_abs(prim.video_set_cursor_addr)
+        b.mov_reg(0, 6)
+        b.bl_abs(prim.video_printf_addr)
+        b.pop16(0x70, pc=True)
 
-    b.label("set_color")
-    b.mov_reg(2, 0)
-    b.eors(2, 1)
-    c_min = min(prim.fgx_var, prim.bgx_var, prim.eorx_var)
-    c_max = max(prim.fgx_var, prim.bgx_var, prim.eorx_var)
-    if (
-        (c_max - c_min) <= 124
-        and ((prim.fgx_var - c_min) & 3) == 0
-        and ((prim.bgx_var - c_min) & 3) == 0
-        and ((prim.eorx_var - c_min) & 3) == 0
-    ):
-        b.mov32(3, c_min)
-        b.str_imm(0, 3, prim.fgx_var - c_min)
-        b.str_imm(1, 3, prim.bgx_var - c_min)
-        b.str_imm(2, 3, prim.eorx_var - c_min)
-    else:
-        b.mov32(3, prim.fgx_var)
-        b.str_imm(0, 3, 0)
-        b.mov32(3, prim.bgx_var)
-        b.str_imm(1, 3, 0)
-        b.mov32(3, prim.eorx_var)
-        b.str_imm(2, 3, 0)
-    b.emit16(0x4770)
+        b.label("set_color")
+        b.mov_reg(2, 0)
+        b.eors(2, 1)
+        c_min = min(prim.fgx_var, prim.bgx_var, prim.eorx_var)
+        c_max = max(prim.fgx_var, prim.bgx_var, prim.eorx_var)
+        if (
+            (c_max - c_min) <= 124
+            and ((prim.fgx_var - c_min) & 3) == 0
+            and ((prim.bgx_var - c_min) & 3) == 0
+            and ((prim.eorx_var - c_min) & 3) == 0
+        ):
+            b.mov32(3, c_min)
+            b.str_imm(0, 3, prim.fgx_var - c_min)
+            b.str_imm(1, 3, prim.bgx_var - c_min)
+            b.str_imm(2, 3, prim.eorx_var - c_min)
+        else:
+            b.mov32(3, prim.fgx_var)
+            b.str_imm(0, 3, 0)
+            b.mov32(3, prim.bgx_var)
+            b.str_imm(1, 3, 0)
+            b.mov32(3, prim.eorx_var)
+            b.str_imm(2, 3, 0)
+        b.emit16(0x4770)
 
     b.label("fill_box")
     b.push16(0x70, lr=False)
@@ -3586,18 +3949,32 @@ def build_modern_text_menu_payload(
 ) -> bytes:
     if not prim.supported:
         raise ValueError("Modern text menu primitives are not ready.")
-    for required in (
-        prim.video_printf_addr,
-        prim.video_clear_addr,
-        prim.video_set_cursor_addr,
-        prim.wdt_restart_addr,
-        prim.delay_ms_addr,
-        prim.key_detect_addr,
-        prim.key_struct_addr,
-        prim.key_up_offset,
-        prim.key_down_offset,
-        prim.g_boot_mode_addr,
-    ):
+    if prim.fb_direct_text:
+        required_fields = (
+            prim.wdt_restart_addr,
+            prim.delay_ms_addr,
+            prim.keymask_addr,
+            prim.keymask_up_bit,
+            prim.keymask_down_bit,
+            prim.keymask_power_bit,
+            prim.g_boot_mode_addr,
+            prim.font_table_addr,
+            prim.pgd_ptr_var,
+        )
+    else:
+        required_fields = (
+            prim.video_printf_addr,
+            prim.video_clear_addr,
+            prim.video_set_cursor_addr,
+            prim.wdt_restart_addr,
+            prim.delay_ms_addr,
+            prim.key_detect_addr,
+            prim.key_struct_addr,
+            prim.key_up_offset,
+            prim.key_down_offset,
+            prim.g_boot_mode_addr,
+        )
+    for required in required_fields:
         if required is None:
             raise ValueError("Missing modern text menu primitive address.")
 
@@ -3605,6 +3982,9 @@ def build_modern_text_menu_payload(
     chosen_theme = str(theme_name).lower()
     if chosen_theme not in VIVID_THEMES:
         chosen_theme = DEFAULT_THEME
+
+    if prim.fb_direct_text and prim.vivid_ui_ready:
+        return _build_vivid_argb8888_payload(prim, base_va, VIVID_THEMES[chosen_theme])
 
     if vivid and prim.vivid_ui_ready:
         return _build_vivid_argb8888_payload(prim, base_va, VIVID_THEMES[chosen_theme])

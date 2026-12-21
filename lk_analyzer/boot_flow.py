@@ -22,6 +22,7 @@ from .models import (
 )
 from .modern_menu import (
     decode_cfg_function,
+    discover_direct_menu_hook,
     discover_modern_boot_mode_variable,
     discover_modern_hook,
     is_modern_oppo_lk,
@@ -746,6 +747,14 @@ def _rank_integration_candidates(
             boot_select_va=boot_select_va,
             app_init_va=app_init_va,
         )
+        if modern_hook is None:
+            modern_hook = discover_direct_menu_hook(
+                report,
+                addr_space,
+                disasm,
+                boot_select_va=boot_select_va,
+                app_init_va=app_init_va,
+            )
 
     if modern_hook is not None and modern_hook.function_addr in report.functions:
         bfn = report.functions[modern_hook.function_addr]
