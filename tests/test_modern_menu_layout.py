@@ -12,6 +12,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from lk_analyzer import modern_menu as mm
 from lk_analyzer.arch import DisassemblerBackend
+from lk_analyzer.config_manager import _set_extra_patch_config, format_kconfig
 from lk_analyzer.models import Architecture, InstructionSet
 from lk_analyzer.themes import DEFAULT_THEME, VIVID_THEMES
 
@@ -68,12 +69,14 @@ class ModernMenuLayoutTests(unittest.TestCase):
     def test_vivid_payload_builds_for_all_scales(self) -> None:
         for scale in (1, 2, 3, 4):
             for pixel in (True, False):
-                with self.subTest(scale=scale, pixel=pixel):
-                    prim = make_primitives(pixel=pixel, scale=scale)
-                    code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES[DEFAULT_THEME])
-                    self.assertGreater(len(code), 2000)
-                    self.assertLess(len(code), 6000)
-                    self.assertEqual(code[:2], b"\x2d\xe9")
+                for row_col in ((False,) if pixel else (False, True)):
+                    with self.subTest(scale=scale, pixel=pixel, row_col=row_col):
+                        prim = make_primitives(pixel=pixel, scale=scale)
+                        prim.cursor_is_row_col = row_col
+                        code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES[DEFAULT_THEME])
+                        self.assertGreater(len(code), 2000)
+                        self.assertLess(len(code), 6000)
+                        self.assertEqual(code[:2], b"\x2d\xe9")
         self.assertEqual(mm.MENU_AUTO_BOOT_SECONDS, 7)
 
     def test_sunset_arcade_texts_and_removed_footer(self) -> None:
@@ -89,7 +92,7 @@ class ModernMenuLayoutTests(unittest.TestCase):
             b"RECOVERY\x00",
             b"FASTBOOT\x00",
             b"NORMAL BOOT\x00",
-            b"ORANGEFOX RECOVERY\x00",
+            b"BOOT TO RECOVERY\x00",
             b"USB FLASH AND SERVICE MODE\x00",
             b"START ANDROID SYSTEM\x00",
             b"Starting Recovery...\x00",
@@ -114,7 +117,11 @@ class ModernMenuLayoutTests(unittest.TestCase):
         insns = list(dis.disasm_range(code, 0x4C40C2BC, InstructionSet.THUMB, detail=False))
         mnemonics = {f"{i.mnemonic} {i.op_str}" for i in insns}
         for s in (b"DEVELOPED BY MELEK SAIDANI", b"B  O  O  T    M  E  N  U", b"CHOOSE YOUR BOOT PATH"):
-            self.assertIn(f"movw r1, #{hex(len(s) * 16 // 2)}", mnemonics)
+            half = len(s) * 16 // 2
+            self.assertTrue(
+                f"movs r1, #{hex(half)}" in mnemonics or f"movw r1, #{hex(half)}" in mnemonics,
+                f"missing centered constant for {s!r}",
+            )
         self.assertIn(struct.pack("<I", len(b"Starting Fastboot...") * 16 // 2), code)
 
     def test_vivid_payload_modes_timer_and_addresses(self) -> None:
@@ -139,6 +146,60 @@ class ModernMenuLayoutTests(unittest.TestCase):
         self.assertIn(b"USB FLASH SERVICE\x00", code)
         self.assertIn(b"ANDROID SYSTEM\x00", code)
         self.assertNotIn(b"USB FLASH AND SERVICE MODE\x00", code)
+
+    def test_split_payload_for_cell_cursor_console(self) -> None:
+        prim = make_primitives(pixel=False, scale=1)
+        prim.cursor_is_row_col = True
+        code, data = mm._build_vivid_argb8888_payload(
+            prim,
+            0x4800DF68,
+            VIVID_THEMES[DEFAULT_THEME],
+            data_va=0x4802D688,
+            split_parts=True,
+        )
+        self.assertLessEqual(len(code), 2340)
+        self.assertEqual(len(data), 672)
+        self.assertEqual(data[:4], bytes.fromhex("330619ff"))
+        dis = DisassemblerBackend(Architecture.ARM32)
+        insns = list(dis.disasm_range(code, 0x4800DF68, InstructionSet.THUMB, detail=False))
+        mnemonics = {f"{i.mnemonic} {i.op_str}" for i in insns}
+        self.assertIn("movw r0, #0xd688", mnemonics)
+        self.assertIn("movt r0, #0x4802", mnemonics)
+        self.assertFalse(any(i.mnemonic.startswith("udiv") for i in insns))
+        self.assertIn("ldrh.w r0, [r4, #0x138]", mnemonics)
+        self.assertIn("ldrh.w r0, [r4, #0x13c]", mnemonics)
+
+    def test_second_extra_patch_config_keys(self) -> None:
+        cfg: dict = {}
+        _set_extra_patch_config(
+            cfg,
+            [
+                {
+                    "address": 0x4800DF64,
+                    "file_offset": 0xE164,
+                    "size": 10,
+                    "original_sha256": "a" * 64,
+                    "replacement_bytes_hex": "00",
+                    "replacement_sha256": "b" * 64,
+                },
+                {
+                    "address": 0x4802D688,
+                    "file_offset": 0x2D888,
+                    "size": 20,
+                    "original_sha256": "c" * 64,
+                    "replacement_bytes_hex": "11",
+                    "replacement_sha256": "d" * 64,
+                },
+            ],
+        )
+        text = format_kconfig(cfg)
+        self.assertIn("CONFIG_PATCH_EXTRA_ADDR=0x4800df64", text)
+        self.assertIn("CONFIG_PATCH_EXTRA2_ADDR=0x4802d688", text)
+        self.assertIn("CONFIG_PATCH_EXTRA2_SIZE=20", text)
+        self.assertIn("CONFIG_PATCH_EXTRA2_FILE_OFFSET=0x2d888", text)
+        _set_extra_patch_config(cfg, [])
+        self.assertNotIn("CONFIG_PATCH_EXTRA_ADDR", cfg)
+        self.assertNotIn("CONFIG_PATCH_EXTRA2_ADDR", cfg)
 
 
 class VolumePromptHelperTests(unittest.TestCase):

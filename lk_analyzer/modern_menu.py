@@ -87,6 +87,7 @@ class ModernTextMenuPrimitives:
     pixel_format: str = "UNKNOWN"
     bpp: int = 0
     cursor_is_pixel_xy: bool = False
+    cursor_is_row_col: bool = False
     text_font_scale: int = 2
     key_detect_addr: Optional[int] = None
     key_struct_addr: Optional[int] = None
@@ -132,6 +133,7 @@ class ModernTextMenuPrimitives:
             "pixel_format": self.pixel_format,
             "bpp": self.bpp,
             "cursor_is_pixel_xy": self.cursor_is_pixel_xy,
+            "cursor_is_row_col": self.cursor_is_row_col,
             "text_font_scale": self.text_font_scale,
             "pgd_ptr": _h(self.pgd_ptr_var),
             "fgx": _h(self.fgx_var),
@@ -1640,14 +1642,14 @@ def _discover_cfb_console_32bit_globals(
     return pgd_ptr_var, fgx_var, bgx_var, eorx_var, mt_disp_update_addr, pixel_format, bpp
 
 
-def _discover_text_font_scale(
+def _discover_text_font_scale_immediate(
     report: AnalysisReport,
     addr_space: AddressSpace,
     disasm: DisassemblerBackend,
     printf_addr: Optional[int],
-) -> int:
+) -> Optional[int]:
     if printf_addr is None or printf_addr not in report.functions:
-        return 2
+        return None
     fn = report.functions[printf_addr]
     scan_len = max(fn.size if fn.size >= 24 else 64, 64)
     insns = _linear_thumb_insns(addr_space, disasm, printf_addr, scan_len)
@@ -1666,7 +1668,142 @@ def _discover_text_font_scale(
             continue
         if mn.startswith(("ldr", "pop", "add", "sub", "and", "orr", "eor", "lsl", "lsr", "asr", "mul")) and op.startswith("r0,"):
             last_imm = None
-    return 2
+    return None
+
+
+def _discover_text_font_scale(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    printf_addr: Optional[int],
+) -> int:
+    found = _discover_text_font_scale_immediate(report, addr_space, disasm, printf_addr)
+    return found if found is not None else 2
+
+
+def _text_call_chain(report: AnalysisReport, start_va: int, depth: int = 4) -> Set[int]:
+    seen: Set[int] = set()
+    queue: Deque[Tuple[int, int]] = deque([(start_va, 0)])
+    while queue:
+        va, d = queue.popleft()
+        if va in seen or d > depth:
+            continue
+        seen.add(va)
+        fn = report.functions.get(va)
+        if fn is None:
+            continue
+        for callee in fn.callees:
+            if callee not in seen and callee in report.functions:
+                queue.append((callee, d + 1))
+    return seen
+
+
+def _collect_global_shift_immediates(
+    insns: List[Any],
+    refs: List[Tuple[int, int]],
+    targets: Tuple[int, int],
+) -> Dict[int, List[int]]:
+    shifts: Dict[int, List[int]] = {targets[0]: [], targets[1]: []}
+    by_addr = {ins.address: idx for idx, ins in enumerate(insns)}
+    for ref_addr, global_addr in refs:
+        if global_addr not in shifts:
+            continue
+        idx = by_addr.get(ref_addr)
+        if idx is None:
+            continue
+        add_reg = insns[idx].op_str.split(",")[0].strip()
+        if not re.match(r"^r\d+$", add_reg):
+            continue
+        load_reg: Optional[str] = None
+        for j in range(idx + 1, min(len(insns), idx + 16)):
+            ins = insns[j]
+            mn = ins.mnemonic
+            op = ins.op_str.strip()
+            if mn in ("bl", "blx", "b", "b.w", "cbz", "cbnz") or _block_is_cond_branch(mn):
+                break
+            if load_reg is None:
+                if mn in ("ldr", "ldr.w"):
+                    m = re.match(r"^(r\d+),\s*\[(r\d+)(?:,\s*#\d+)?\]$", op)
+                    if m and m.group(2) == add_reg:
+                        load_reg = m.group(1)
+                continue
+            parts = [p.strip() for p in op.split(",")]
+            if mn in ("lsls", "lsl.w", "lsl"):
+                if len(parts) == 2 and parts[0] == load_reg and parts[1].startswith("#"):
+                    try:
+                        shifts[global_addr].append(int(parts[1][1:], 0))
+                    except ValueError:
+                        pass
+                    break
+                if len(parts) == 3 and parts[1] == load_reg and parts[2].startswith("#"):
+                    try:
+                        shifts[global_addr].append(int(parts[2][1:], 0))
+                    except ValueError:
+                        pass
+                    break
+            if parts and parts[0] == load_reg and mn not in ("cmp", "cmp.w", "tst", "teq"):
+                load_reg = None
+    return shifts
+
+
+def _discover_video_cursor_and_metrics(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    printf_addr: Optional[int],
+    cursor_addr: Optional[int],
+) -> Tuple[bool, bool, int]:
+    immediate_scale = _discover_text_font_scale_immediate(report, addr_space, disasm, printf_addr)
+    fallback_scale: Optional[int] = None
+    pixel_xy = False
+    row_col = False
+    if cursor_addr is not None and cursor_addr in report.functions:
+        cfn = report.functions[cursor_addr]
+        c_insns = _linear_thumb_insns(addr_space, disasm, cursor_addr, min(cfn.size, 96))
+        bl_count = sum(1 for ins in c_insns if ins.mnemonic in ("bl", "blx"))
+        pixel_xy = bl_count >= 2
+        if not pixel_xy and printf_addr is not None:
+            try:
+                ops, _snapshots = analyze_function_dataflow(cursor_addr, report, addr_space, disasm)
+            except Exception:
+                ops = []
+            g_r0 = next(
+                (op.addr for op in ops if op.kind == "write" and op.size == 4 and op.src_reg == "r0"),
+                None,
+            )
+            g_r1 = next(
+                (op.addr for op in ops if op.kind == "write" and op.size == 4 and op.src_reg == "r1"),
+                None,
+            )
+            if g_r0 is not None and g_r1 is not None and g_r0 != g_r1:
+                chain = _text_call_chain(report, printf_addr, depth=4)
+                for va in sorted(chain):
+                    fn = report.functions.get(va)
+                    if fn is None or fn.isa != InstructionSet.THUMB or fn.size <= 0 or fn.size > 2400:
+                        continue
+                    insns = _linear_thumb_insns(addr_space, disasm, va, fn.size)
+                    refs = [
+                        (ia, ga)
+                        for ia, ga in _resolve_pc_relative_globals(addr_space, insns)
+                        if ga in (g_r0, g_r1)
+                    ]
+                    if not refs:
+                        continue
+                    shifts = _collect_global_shift_immediates(insns, refs, (g_r0, g_r1))
+                    if not shifts[g_r0] or not shifts[g_r1]:
+                        continue
+                    s0 = min(shifts[g_r0])
+                    s1 = min(shifts[g_r1])
+                    if s0 < s1:
+                        row_col = False
+                    elif s1 < s0:
+                        row_col = True
+                    min_shift = min(s0, s1)
+                    if 3 <= min_shift <= 5:
+                        fallback_scale = 1 << (min_shift - 3)
+                    break
+    scale = immediate_scale if immediate_scale is not None else (fallback_scale if fallback_scale is not None else 2)
+    return pixel_xy, row_col, scale
 
 
 def _prompt_mode_value(
@@ -1957,11 +2094,11 @@ def discover_modern_text_menu_primitives(
     prim.video_printf_addr = printf_addr
     prim.video_clear_addr = clear_addr
     prim.video_set_cursor_addr = cursor_addr
-    if cursor_addr is not None and cursor_addr in report.functions:
-        c_insns = _linear_thumb_insns(addr_space, disasm, cursor_addr, min(report.functions[cursor_addr].size, 96))
-        bl_count = sum(1 for ins in c_insns if ins.mnemonic in ("bl", "blx"))
-        prim.cursor_is_pixel_xy = bl_count >= 2
-    prim.text_font_scale = _discover_text_font_scale(report, addr_space, disasm, printf_addr)
+    (
+        prim.cursor_is_pixel_xy,
+        prim.cursor_is_row_col,
+        prim.text_font_scale,
+    ) = _discover_video_cursor_and_metrics(report, addr_space, disasm, printf_addr, cursor_addr)
     if printf_addr is None or clear_addr is None or cursor_addr is None:
         prim.errors.append("Framebuffer text output primitives (video_printf / clear / cursor) not verified.")
 
@@ -2419,11 +2556,57 @@ def find_modern_code_donors(
     return donors
 
 
+def find_preexisting_menu_hooks(
+    report: AnalysisReport,
+    addr_space: AddressSpace,
+    disasm: DisassemblerBackend,
+    prim: ModernTextMenuPrimitives,
+) -> List[int]:
+    code_ranges = [
+        (rg.vaddr, rg.vaddr + rg.size)
+        for rg in report.regions
+        if rg.kind in (RegionKind.CODE_ARM, RegionKind.CODE_THUMB, RegionKind.CODE_MIXED, RegionKind.CODE_AARCH64)
+    ]
+    scan_funcs: List[int] = []
+    if prim.boot_select_va is not None:
+        scan_funcs.append(prim.boot_select_va)
+    role_map = {f.role: f for f in report.subsystem_findings}
+    for role in ("platform_init", "boot_mode_select"):
+        if role in role_map and role_map[role].address not in scan_funcs:
+            scan_funcs.append(role_map[role].address)
+    keywords = (b"boot mode", b"boot menu", b"volume_up", b"volume_down", b"vol+", b"vol-")
+    found: List[int] = []
+    for fn_va in scan_funcs:
+        fn = report.functions.get(fn_va)
+        if fn is None or fn.isa != InstructionSet.THUMB:
+            continue
+        for ins in decode_cfg_function(fn_va, report, addr_space, disasm):
+            if ins.mnemonic not in ("bl", "blx"):
+                continue
+            tgt = _branch_target(ins.op_str)
+            if tgt is None or tgt in found:
+                continue
+            if any(lo <= tgt < hi for lo, hi in code_ranges):
+                continue
+            chunk = addr_space.read_bytes(tgt, 0x500)
+            if not chunk or len(chunk) < 8:
+                continue
+            if not any(k in chunk.lower() for k in keywords):
+                continue
+            head = list(disasm.disasm_range(chunk[:8], tgt, InstructionSet.THUMB, detail=False, count=3))
+            if not head or head[0].size != 2 or head[0].mnemonic not in ("push", "push.w", "movs", "mov", "sub", "b"):
+                continue
+            found.append(tgt)
+    return found
+
+
 def _build_vivid_argb8888_payload(
     prim: ModernTextMenuPrimitives,
     base_va: int,
     theme: UIThemePalette,
-) -> bytes:
+    data_va: Optional[int] = None,
+    split_parts: bool = False,
+) -> Any:
     assert prim.video_printf_addr is not None
     assert prim.video_set_cursor_addr is not None
     assert prim.wdt_restart_addr is not None
@@ -2453,11 +2636,11 @@ def _build_vivid_argb8888_payload(
     timer_texts = tuple(f"AUTO BOOT IN {sec}s".encode() for sec in range(1, MENU_AUTO_BOOT_SECONDS + 1))
     labels = (b"RECOVERY", b"FASTBOOT", b"NORMAL BOOT")
     if cw >= 28:
-        descs = (b"ORANGEFOX RECOVERY", b"USB FLASH SERVICE", b"ANDROID SYSTEM")
+        descs = (b"BOOT TO RECOVERY", b"USB FLASH SERVICE", b"ANDROID SYSTEM")
     elif cw >= 24:
-        descs = (b"ORANGEFOX RECOVERY", b"USB FLASH SERVICE", b"START ANDROID SYSTEM")
+        descs = (b"BOOT TO RECOVERY", b"USB FLASH SERVICE", b"START ANDROID SYSTEM")
     else:
-        descs = (b"ORANGEFOX RECOVERY", b"USB FLASH AND SERVICE MODE", b"START ANDROID SYSTEM")
+        descs = (b"BOOT TO RECOVERY", b"USB FLASH AND SERVICE MODE", b"START ANDROID SYSTEM")
     cfm_texts = (b"Starting Recovery...", b"Starting Fastboot...", b"Starting System...")
     star_specs = (
         (0.09, 0.11, 6, 0),
@@ -2486,7 +2669,10 @@ def _build_vivid_argb8888_payload(
     credit_y = gh
     title_y = credit_y + gh + 12
     shadow_off = max(2, gh // 8)
-    stripe_y = title_y + gh + 8
+    shadow_off_x = shadow_off if prim.cursor_is_pixel_xy else cw
+    shadow_off_y = shadow_off if prim.cursor_is_pixel_xy else gh
+    title_stripe_gap = gh if prim.cursor_is_pixel_xy else gh * 2
+    stripe_y = title_y + title_stripe_gap + 8
     stripe_h = max(4, gh // 5)
     sub_y = stripe_y + stripe_h + 14
     pill_y = sub_y + gh + 16
@@ -2537,6 +2723,17 @@ def _build_vivid_argb8888_payload(
         b.b_w_label(label)
         b.label(skip)
 
+    def key_check(offset: int, pressed_label: str) -> None:
+        skip_counter[0] += 1
+        skip = f"__kc_{skip_counter[0]}"
+        b.ldrh_imm(0, 4, offset)
+        b.cmp_imm(0, 0)
+        b.bcc_label(0, skip)
+        b.bl_abs(prim.key_detect_addr)
+        b.cmp_imm(0, 0)
+        far_bcc(1, pressed_label)
+        b.label(skip)
+
     b.push_w(0x4FF8)
 
     b.mov32(2, prim.g_boot_mode_addr)
@@ -2582,20 +2779,14 @@ def _build_vivid_argb8888_payload(
         b.movw(0, 0x0FFF)
         b.bl_abs(prim.display_set_backlight_addr)
 
+    b.movs_imm(0, 0)
+    b.bl_abs(prim.key_detect_addr)
+
     b.label("wait_init_rel")
     b.bl_abs(prim.wdt_restart_addr)
-    b.ldrh_imm(0, 4, prim.key_down_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    far_bcc(1, "wait_init_delay")
-    b.ldrh_imm(0, 4, pwr_off)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    far_bcc(1, "wait_init_delay")
-    b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    far_bcc(1, "wait_init_delay")
+    key_check(prim.key_down_offset, "wait_init_delay")
+    key_check(pwr_off, "wait_init_delay")
+    key_check(prim.key_up_offset, "wait_init_delay")
     b.b_w_label("poll_loop")
     b.label("wait_init_delay")
     b.movs_imm(0, 20)
@@ -2604,18 +2795,9 @@ def _build_vivid_argb8888_payload(
 
     b.label("poll_loop")
     b.bl_abs(prim.wdt_restart_addr)
-    b.ldrh_imm(0, 4, prim.key_down_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    far_bcc(1, "nav_rel")
-    b.ldrh_imm(0, 4, pwr_off)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    far_bcc(1, "ok_rel")
-    b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.bl_abs(prim.key_detect_addr)
-    b.cmp_imm(0, 0)
-    far_bcc(1, "up_rel")
+    key_check(prim.key_down_offset, "nav_rel")
+    key_check(pwr_off, "ok_rel")
+    key_check(prim.key_up_offset, "up_rel")
     b.cmp_imm(6, 0)
     far_bcc(0, "poll_delay")
     b.movs_imm(0, 50)
@@ -2696,9 +2878,11 @@ def _build_vivid_argb8888_payload(
     b.mov32(12, pal.confirm_bg)
     b.bl_label("fill_box")
     b.bl_label("draw_topbar")
-    b.lsls_imm(2, 5, 5)
-    b.mov32_label(1, "tbl_cfm")
-    b.adds_reg(2, 1, 2)
+    b.lsls_imm(2, 5, 4)
+    b.lsls_imm(3, 5, 3)
+    b.adds_reg(2, 2, 3)
+    b.mov32_label(3, "tbl_cfm")
+    b.adds_reg(2, 3, 2)
     b.lsls_imm(3, 5, 2)
     b.mov32_label(0, "tbl_cfm_colors")
     b.adds_reg(3, 0, 3)
@@ -2937,8 +3121,8 @@ def _build_vivid_argb8888_payload(
     b.lsrs_imm(0, 0, 1)
     b.mov32(1, title_halfw)
     b.subs_reg(0, 0, 1)
-    b.adds_imm(0, shadow_off)
-    b.mov32(1, title_y + shadow_off)
+    b.adds_imm(0, shadow_off_x)
+    b.mov32(1, title_y + shadow_off_y)
     b.mov32_label(2, "str_title")
     b.mov32(3, pal.title_shadow)
     b.bl_label("draw_text")
@@ -3167,6 +3351,8 @@ def _build_vivid_argb8888_payload(
     b.mov_reg(1, 6)
     b.adds_imm(1, desc_dy)
     b.lsls_imm(2, 4, 5)
+    b.lsls_imm(3, 4, 2)
+    b.subs_reg(2, 2, 3)
     b.mov32_label(3, "tbl_descs")
     b.adds_reg(2, 3, 2)
     b.ldr_sp_imm(3, 12)
@@ -3232,21 +3418,31 @@ def _build_vivid_argb8888_payload(
     if prim.cursor_is_pixel_xy:
         b.mov_reg(0, 4)
         b.mov_reg(1, 5)
-    elif scale == 3:
-        b.mov_reg(0, 4)
-        b.mov32(2, 43691)
-        b.muls(0, 2)
-        b.lsrs_imm(0, 0, 20)
-        b.mov_reg(1, 5)
-        b.mov32(2, 43691)
-        b.muls(1, 2)
-        b.lsrs_imm(1, 1, 21)
     else:
-        col_shift = 3 if scale == 1 else 4 if scale == 2 else 5
         b.mov_reg(0, 4)
-        b.lsrs_imm(0, 0, col_shift)
+        if scale == 3:
+            b.adds_imm(0, cw // 2)
+            b.mov32(2, 43691)
+            b.muls(0, 2)
+            b.lsrs_imm(0, 0, 20)
+        else:
+            col_shift = 3 if scale == 1 else 4 if scale == 2 else 5
+            b.adds_imm(0, cw // 2)
+            b.lsrs_imm(0, 0, col_shift)
         b.mov_reg(1, 5)
-        b.lsrs_imm(1, 1, col_shift + 1)
+        if scale == 3:
+            b.adds_imm(1, gh // 2)
+            b.mov32(2, 43691)
+            b.muls(1, 2)
+            b.lsrs_imm(1, 1, 21)
+        else:
+            row_shift = 4 if scale == 1 else 5 if scale == 2 else 6
+            b.adds_imm(1, gh // 2)
+            b.lsrs_imm(1, 1, row_shift)
+        if prim.cursor_is_row_col:
+            b.mov_reg(2, 0)
+            b.mov_reg(0, 1)
+            b.mov_reg(1, 2)
     b.bl_abs(prim.video_set_cursor_addr)
     b.mov_reg(0, 6)
     b.bl_abs(prim.video_printf_addr)
@@ -3303,6 +3499,9 @@ def _build_vivid_argb8888_payload(
     b.emit16(0x4770)
 
     b.align4()
+    data_offset = len(b.buf)
+    actual_data_va = data_va if data_va is not None else base_va + data_offset
+    b.relocate_tail("tbl_bg", actual_data_va)
     b.label("tbl_bg")
     for v in pal.bg_bands:
         b.emit_word(v)
@@ -3350,8 +3549,8 @@ def _build_vivid_argb8888_payload(
         b.emit_bytes_raw(s + b"\x00" * (16 - len(s)))
     b.label("tbl_descs")
     for s in descs:
-        assert len(s) < 32
-        b.emit_bytes_raw(s + b"\x00" * (32 - len(s)))
+        assert len(s) < 28
+        b.emit_bytes_raw(s + b"\x00" * (28 - len(s)))
     b.label("tbl_timer")
     for s in timer_texts:
         assert len(s) + 1 <= 16
@@ -3372,9 +3571,12 @@ def _build_vivid_argb8888_payload(
     b.align4()
     b.label("tbl_cfm")
     for s in cfm_texts:
-        assert len(s) < 32
-        b.emit_bytes_raw(s + b"\x00" * (32 - len(s)))
-    return b.finalize()
+        assert len(s) < 24
+        b.emit_bytes_raw(s + b"\x00" * (24 - len(s)))
+    blob = b.finalize()
+    if split_parts:
+        return blob[:data_offset], blob[data_offset:]
+    return blob
 
 def build_modern_text_menu_payload(
     prim: ModernTextMenuPrimitives,
@@ -3442,7 +3644,7 @@ def build_modern_text_menu_payload(
         b.movs_imm(0, 0)
         b.lsls_imm(1, 6, 4)
     else:
-        b.mov_reg(0, 6)
+        b.movs_imm(0, 0)
         b.movs_imm(1, 0)
     b.bl_abs(prim.video_set_cursor_addr)
     b.ldr_label(0, "str_hdr")
@@ -3542,7 +3744,7 @@ def build_modern_text_menu_payload(
         b.movs_imm(0, 0)
         b.lsls_imm(1, 6, 4)
     else:
-        b.mov_reg(0, 6)
+        b.movs_imm(0, 0)
         b.movs_imm(1, 0)
     b.bl_abs(prim.video_set_cursor_addr)
     b.cmp_imm(5, 0)
@@ -3597,3 +3799,24 @@ def build_modern_text_menu_payload(
         b.emit_bytes_raw(data + b"\x00")
 
     return b.finalize()
+
+
+def build_modern_vivid_split_payload(
+    prim: ModernTextMenuPrimitives,
+    code_va: int,
+    data_va: int,
+    theme_name: str = DEFAULT_THEME,
+) -> Tuple[bytes, bytes]:
+    if not prim.supported or not prim.vivid_ui_ready:
+        raise ValueError("Modern vivid UI primitives are not ready.")
+    chosen_theme = str(theme_name).lower()
+    if chosen_theme not in VIVID_THEMES:
+        chosen_theme = DEFAULT_THEME
+    parts = _build_vivid_argb8888_payload(
+        prim,
+        code_va,
+        VIVID_THEMES[chosen_theme],
+        data_va=data_va,
+        split_parts=True,
+    )
+    return parts[0], parts[1]

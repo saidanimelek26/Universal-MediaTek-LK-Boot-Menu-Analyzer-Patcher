@@ -14,7 +14,9 @@ The vivid ARGB8888 boot menu uses the single built-in `sunset` theme (the old `n
 - The old bottom footer text and the bottom `UP / DOWN / SELECT` hint box were removed.
 - A 7-second automatic boot timer: if no key is pressed, `NORMAL BOOT` is selected automatically and Android starts. Pressing `VOL+`, `VOL-`, or `PWR` cancels the countdown and switches the pill to `MANUAL SELECT`.
 - Controls: `VOL+` moves up, `VOL-` moves down, `PWR` confirms the highlighted mode.
-- Works with any LK font scale (1-4) and with both pixel and character-cell `video_set_cursor` implementations.
+- Works with any LK font scale (1-4) and with every detected `video_set_cursor` convention: pixel coordinates `(x, y)`, character cells `(column, row)`, and console cells `(row, column)` where the LK font is native 8x16.
+- Automatically splits the UI executable code and its read-only tables/strings across two verified donor caves when no single donor region is large enough for the full vivid payload (used for MT6765/OPPO 6765 images such as the Realme C21), while single-cave images keep the contiguous layout.
+- Initializes the LK keypad tables on menu entry and ignores keymap slots whose key code is zero, so boards where only one volume key is mapped still navigate all three options with that key while Power confirms.
 
 ## Quick Usage (One Command)
 

@@ -17,6 +17,12 @@ from .ui_patcher import VIVID_THEMES, discover_ui_primitives
 
 _BRANCH_TARGET_RE = re.compile(r"#(0x[0-9a-fA-F]+|\d+)$")
 _KCONFIG_LINE_RE = re.compile(r"^([A-Z0-9_]+)=(.*)$")
+_EXTRA_PREFIXES = (
+    "CONFIG_PATCH_EXTRA_",
+    "CONFIG_PATCH_EXTRA2_",
+    "CONFIG_PATCH_EXTRA3_",
+    "CONFIG_PATCH_EXTRA4_",
+)
 
 
 @dataclass
@@ -93,6 +99,22 @@ def _parse_kval(raw: str) -> Any:
     if s.isdigit():
         return int(s)
     return s
+
+
+def _set_extra_patch_config(cfg: Dict[str, Any], extras: List[Dict[str, Any]]) -> None:
+    for key in list(cfg):
+        if any(key.startswith(prefix) for prefix in _EXTRA_PREFIXES):
+            cfg.pop(key, None)
+    for idx, extra in enumerate(extras[: len(_EXTRA_PREFIXES)]):
+        prefix = _EXTRA_PREFIXES[idx]
+        cfg[prefix + "ADDR"] = extra.get("address")
+        cfg[prefix + "FILE_OFFSET"] = (
+            f"0x{int(extra['file_offset']):x}" if extra.get("file_offset") is not None else None
+        )
+        cfg[prefix + "SIZE"] = extra.get("size")
+        cfg[prefix + "ORIGINAL_SHA256"] = extra.get("original_sha256")
+        cfg[prefix + "REPLACEMENT_BYTES"] = extra.get("replacement_bytes_hex")
+        cfg[prefix + "REPLACEMENT_SHA256"] = extra.get("replacement_sha256")
 
 
 def generate_kconfig(
@@ -227,19 +249,7 @@ def generate_kconfig(
         "CONFIG_PATCH_VERIFIED": False,
     }
     if plan.extra_patches:
-        extra = plan.extra_patches[0]
-        cfg.update(
-            {
-                "CONFIG_PATCH_EXTRA_ADDR": extra.get("address"),
-                "CONFIG_PATCH_EXTRA_FILE_OFFSET": (
-                    f"0x{int(extra['file_offset']):x}" if extra.get("file_offset") is not None else None
-                ),
-                "CONFIG_PATCH_EXTRA_SIZE": extra.get("size"),
-                "CONFIG_PATCH_EXTRA_ORIGINAL_SHA256": extra.get("original_sha256"),
-                "CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES": extra.get("replacement_bytes_hex"),
-                "CONFIG_PATCH_EXTRA_REPLACEMENT_SHA256": extra.get("replacement_sha256"),
-            }
-        )
+        _set_extra_patch_config(cfg, plan.extra_patches)
     return cfg
 
 
@@ -254,24 +264,7 @@ def apply_plan_to_config(cfg: Dict[str, Any], plan: IntegrationPlan) -> None:
     cfg["CONFIG_PATCH_ORIGINAL_BYTES"] = plan.original_bytes_hex
     cfg["CONFIG_PATCH_REPLACEMENT_BYTES"] = plan.replacement_bytes_hex
     cfg["CONFIG_PATCH_READY"] = bool(plan.ready)
-    if plan.extra_patches:
-        extra = plan.extra_patches[0]
-        cfg.update(
-            {
-                "CONFIG_PATCH_EXTRA_ADDR": extra.get("address"),
-                "CONFIG_PATCH_EXTRA_FILE_OFFSET": (
-                    f"0x{int(extra['file_offset']):x}" if extra.get("file_offset") is not None else None
-                ),
-                "CONFIG_PATCH_EXTRA_SIZE": extra.get("size"),
-                "CONFIG_PATCH_EXTRA_ORIGINAL_SHA256": extra.get("original_sha256"),
-                "CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES": extra.get("replacement_bytes_hex"),
-                "CONFIG_PATCH_EXTRA_REPLACEMENT_SHA256": extra.get("replacement_sha256"),
-            }
-        )
-    else:
-        for key in list(cfg):
-            if key.startswith("CONFIG_PATCH_EXTRA_"):
-                cfg.pop(key, None)
+    _set_extra_patch_config(cfg, plan.extra_patches)
 
 
 def format_kconfig(cfg: Dict[str, Any]) -> str:
@@ -360,6 +353,24 @@ def format_kconfig(cfg: Dict[str, Any]) -> str:
             ("CONFIG_PATCH_EXTRA_ORIGINAL_SHA256", False),
             ("CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES", False),
             ("CONFIG_PATCH_EXTRA_REPLACEMENT_SHA256", False),
+            ("CONFIG_PATCH_EXTRA2_ADDR", True),
+            ("CONFIG_PATCH_EXTRA2_FILE_OFFSET", True),
+            ("CONFIG_PATCH_EXTRA2_SIZE", False),
+            ("CONFIG_PATCH_EXTRA2_ORIGINAL_SHA256", False),
+            ("CONFIG_PATCH_EXTRA2_REPLACEMENT_BYTES", False),
+            ("CONFIG_PATCH_EXTRA2_REPLACEMENT_SHA256", False),
+            ("CONFIG_PATCH_EXTRA3_ADDR", True),
+            ("CONFIG_PATCH_EXTRA3_FILE_OFFSET", True),
+            ("CONFIG_PATCH_EXTRA3_SIZE", False),
+            ("CONFIG_PATCH_EXTRA3_ORIGINAL_SHA256", False),
+            ("CONFIG_PATCH_EXTRA3_REPLACEMENT_BYTES", False),
+            ("CONFIG_PATCH_EXTRA3_REPLACEMENT_SHA256", False),
+            ("CONFIG_PATCH_EXTRA4_ADDR", True),
+            ("CONFIG_PATCH_EXTRA4_FILE_OFFSET", True),
+            ("CONFIG_PATCH_EXTRA4_SIZE", False),
+            ("CONFIG_PATCH_EXTRA4_ORIGINAL_SHA256", False),
+            ("CONFIG_PATCH_EXTRA4_REPLACEMENT_BYTES", False),
+            ("CONFIG_PATCH_EXTRA4_REPLACEMENT_SHA256", False),
             ("CONFIG_PATCH_READY", False),
             ("CONFIG_PATCH_VERIFIED", False),
         ],
@@ -655,26 +666,36 @@ def validate_kconfig_against_binary(
                     if not addr_space.contains_va(tgt):
                         res.errors.append(f"Replacement branch target 0x{tgt:08x} is out of image bounds.")
 
-    extra_addr = parse_hex_or_int(cfg.get("CONFIG_PATCH_EXTRA_ADDR"))
-    if extra_addr is not None:
-        extra_orig_hash = cfg.get("CONFIG_PATCH_EXTRA_ORIGINAL_SHA256")
-        extra_repl_hex = cfg.get("CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES")
-        extra_repl_hash = cfg.get("CONFIG_PATCH_EXTRA_REPLACEMENT_SHA256")
-        extra_size = parse_hex_or_int(cfg.get("CONFIG_PATCH_EXTRA_SIZE"))
+    occupied_ranges = [(int_va, int_va + len(orig_bytes))]
+    for extra_index, prefix in enumerate(_EXTRA_PREFIXES):
+        code_payload = extra_index != 1
+        extra_addr = parse_hex_or_int(cfg.get(prefix + "ADDR"))
+        if extra_addr is None:
+            continue
+        extra_orig_hash = cfg.get(prefix + "ORIGINAL_SHA256")
+        extra_repl_hex = cfg.get(prefix + "REPLACEMENT_BYTES")
+        extra_repl_hash = cfg.get(prefix + "REPLACEMENT_SHA256")
+        extra_size = parse_hex_or_int(cfg.get(prefix + "SIZE"))
         extra_status = "OK"
         extra_note = ""
         if not addr_space.contains_va(extra_addr):
-            res.errors.append(f"CONFIG_PATCH_EXTRA_ADDR 0x{extra_addr:08x} is outside the loaded image.")
+            res.errors.append(f"{prefix}ADDR 0x{extra_addr:08x} is outside the loaded image.")
             extra_status = "INVALID"
         if not isinstance(extra_orig_hash, str) or not extra_orig_hash:
-            res.errors.append("CONFIG_PATCH_EXTRA_ORIGINAL_SHA256 is unset.")
+            res.errors.append(f"{prefix}ORIGINAL_SHA256 is unset.")
             extra_status = "INVALID"
         if not isinstance(extra_repl_hex, str) or not extra_repl_hex:
-            res.errors.append("CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES is unset.")
+            res.errors.append(f"{prefix}REPLACEMENT_BYTES is unset.")
             extra_status = "INVALID"
         if extra_size is None or extra_size <= 0:
-            res.errors.append("CONFIG_PATCH_EXTRA_SIZE is unset or invalid.")
+            res.errors.append(f"{prefix}SIZE is unset or invalid.")
             extra_status = "INVALID"
+        if extra_size is not None and extra_size > 0:
+            for lo, hi in occupied_ranges:
+                if extra_addr < hi and lo < extra_addr + extra_size:
+                    res.errors.append(f"{prefix} region overlaps another patch region.")
+                    extra_status = "INVALID"
+                    break
         if (
             extra_status == "OK"
             and isinstance(extra_orig_hash, str)
@@ -682,11 +703,6 @@ def validate_kconfig_against_binary(
             and isinstance(extra_repl_hash, str)
             and extra_size is not None
         ):
-            if extra_addr == int_va or (
-                not (extra_addr + extra_size <= int_va or int_va + len(orig_bytes) <= extra_addr)
-            ):
-                res.errors.append("Patch site and extra cave region overlap.")
-                extra_status = "INVALID"
             orig_extra = addr_space.read_bytes(extra_addr, extra_size)
             if orig_extra is None:
                 res.errors.append(f"Cannot read {extra_size} original bytes at extra address 0x{extra_addr:08x}.")
@@ -700,7 +716,7 @@ def validate_kconfig_against_binary(
             try:
                 extra_repl = bytes.fromhex(extra_repl_hex.replace(" ", ""))
             except ValueError as exc:
-                res.errors.append(f"Invalid CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES hex: {exc}")
+                res.errors.append(f"Invalid {prefix}REPLACEMENT_BYTES hex: {exc}")
                 extra_repl = b""
                 extra_status = "INVALID"
             if extra_repl:
@@ -710,19 +726,23 @@ def validate_kconfig_against_binary(
                     )
                     extra_status = "INVALID"
                 if hashlib.sha256(extra_repl).hexdigest().lower() != extra_repl_hash.lower():
-                    res.errors.append("CONFIG_PATCH_EXTRA_REPLACEMENT_SHA256 does not match replacement bytes.")
+                    res.errors.append(f"{prefix}REPLACEMENT_SHA256 does not match replacement bytes.")
                     extra_status = "INVALID"
-                first_ins = disasm.disasm_range(extra_repl[:4], extra_addr, InstructionSet.THUMB, detail=False, count=1)
-                if not first_ins or first_ins[0].size not in (2, 4):
-                    res.errors.append("Extra region replacement payload does not start with a decodable Thumb instruction.")
-                    extra_status = "INVALID"
+                if code_payload:
+                    first_ins = disasm.disasm_range(extra_repl[:4], extra_addr, InstructionSet.THUMB, detail=False, count=1)
+                    if not first_ins or first_ins[0].size not in (2, 4):
+                        res.errors.append("Extra region replacement payload does not start with a decodable Thumb instruction.")
+                        extra_status = "INVALID"
+                    else:
+                        extra_note = (
+                            f"{extra_size} B cave payload, first instruction `{first_ins[0].mnemonic} {first_ins[0].op_str}`"
+                        )
                 else:
-                    extra_note = (
-                        f"{extra_size} B cave payload, first instruction `{first_ins[0].mnemonic} {first_ins[0].op_str}`"
-                    )
+                    extra_note = f"{extra_size} B UI data table region"
+        occupied_ranges.append((extra_addr, extra_addr + (extra_size or 0)))
         res.checked_addresses.append(
             {
-                "field": "CONFIG_PATCH_EXTRA_ADDR",
+                "field": prefix + "ADDR",
                 "address": f"0x{extra_addr:08x}",
                 "status": extra_status,
                 "note": extra_note,

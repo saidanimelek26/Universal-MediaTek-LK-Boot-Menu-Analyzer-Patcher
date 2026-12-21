@@ -223,10 +223,26 @@ def apply_safe_patch(
     patched_buf[foff : foff + len(repl_bytes)] = repl_bytes
     allowed_ranges = [(foff, foff + len(repl_bytes))]
 
-    extra_addr = parse_hex_or_int(config.get("CONFIG_PATCH_EXTRA_ADDR"))
-    if extra_addr is not None:
-        extra_size = parse_hex_or_int(config.get("CONFIG_PATCH_EXTRA_SIZE"))
-        extra_repl_hex = config.get("CONFIG_PATCH_EXTRA_REPLACEMENT_BYTES")
+    for extra_index, extra_prefix in enumerate(
+        (
+            "CONFIG_PATCH_EXTRA_",
+            "CONFIG_PATCH_EXTRA2_",
+            "CONFIG_PATCH_EXTRA3_",
+            "CONFIG_PATCH_EXTRA4_",
+        )
+    ):
+        extra_name = (
+            "modern_text_boot_menu_payload"
+            if extra_index == 0
+            else "modern_text_boot_menu_payload_data"
+            if extra_index == 1
+            else f"additional_patch_{extra_index}"
+        )
+        extra_addr = parse_hex_or_int(config.get(extra_prefix + "ADDR"))
+        if extra_addr is None:
+            continue
+        extra_size = parse_hex_or_int(config.get(extra_prefix + "SIZE"))
+        extra_repl_hex = config.get(extra_prefix + "REPLACEMENT_BYTES")
         extra_fo = session.addr_space.va_to_file_offset(extra_addr)
         if extra_size is None or extra_fo is None or not isinstance(extra_repl_hex, str) or not extra_repl_hex:
             res.errors.append("Extra patch region config is incomplete.")
@@ -240,7 +256,7 @@ def apply_safe_patch(
             res.errors.append("Extra patch region size does not fit the target file.")
             return res
         orig_extra_bytes = orig_raw[extra_fo : extra_fo + extra_size]
-        expected_extra_hash = config.get("CONFIG_PATCH_EXTRA_ORIGINAL_SHA256")
+        expected_extra_hash = config.get(extra_prefix + "ORIGINAL_SHA256")
         if (
             isinstance(expected_extra_hash, str)
             and expected_extra_hash
@@ -250,14 +266,15 @@ def apply_safe_patch(
                 f"Raw file bytes at extra region offset 0x{extra_fo:x} do not match expected original SHA-256."
             )
             return res
-        if foff < extra_fo + extra_size and extra_fo < foff + len(repl_bytes):
-            res.errors.append("Main patch range and extra patch region overlap.")
+        overlap = any(lo < extra_fo + extra_size and extra_fo < hi for lo, hi in allowed_ranges)
+        if overlap:
+            res.errors.append("Extra patch region overlaps another patched region.")
             return res
         patched_buf[extra_fo : extra_fo + extra_size] = extra_repl
         allowed_ranges.append((extra_fo, extra_fo + extra_size))
         res.extra_regions.append(
             {
-                "name": "modern_text_boot_menu_payload",
+                "name": extra_name,
                 "address": f"0x{extra_addr:08x}",
                 "file_offset": f"0x{extra_fo:x}",
                 "size": extra_size,

@@ -11,8 +11,10 @@ from .models import InstructionSet
 from .modern_menu import (
     MENU_AUTO_BOOT_SECONDS,
     build_modern_text_menu_payload,
+    build_modern_vivid_split_payload,
     discover_modern_text_menu_primitives,
     find_modern_code_donors,
+    find_preexisting_menu_hooks,
 )
 from .themes import DEFAULT_THEME
 
@@ -206,9 +208,15 @@ def _plan_modern_text_boot_menu(
 
     donors = find_modern_code_donors(report, session.addr_space, session.disassembler, min_size=256)
     chosen_cave = None
-    payload = b""
+    chosen_blobs: List[Tuple[CodeCave, bytes]] = []
     effective_mode = patch_mode
-    for try_mode in ([patch_mode, "minimal"] if str(patch_mode).lower() == "vivid-ui" else [patch_mode]):
+    split_used = False
+    vivid_requested = str(patch_mode).lower() == "vivid-ui"
+
+    def _donor_ranges_overlap(a: CodeCave, b: CodeCave) -> bool:
+        return a.address < b.address + b.size and b.address < a.address + a.size
+
+    for try_mode in ([patch_mode, "minimal"] if vivid_requested else [patch_mode]):
         for cave in donors:
             entry_va = cave.address + cave.entry_offset
             try:
@@ -223,14 +231,45 @@ def _plan_modern_text_boot_menu(
             full_blob = cave.prefix_bytes + candidate_payload
             if len(full_blob) <= cave.size:
                 chosen_cave = cave
-                payload = full_blob
+                chosen_blobs = [(cave, full_blob)]
                 effective_mode = try_mode
                 break
         if chosen_cave is not None:
             break
+        if try_mode == patch_mode and vivid_requested and prim.vivid_ui_ready:
+            for code_cave in donors:
+                code_va = code_cave.address + code_cave.entry_offset
+                for data_cave in donors:
+                    if data_cave is code_cave or _donor_ranges_overlap(code_cave, data_cave):
+                        continue
+                    data_va = data_cave.address + data_cave.entry_offset
+                    if data_va % 4 != 0:
+                        continue
+                    try:
+                        code_part, data_part = build_modern_vivid_split_payload(
+                            prim,
+                            code_va,
+                            data_va,
+                            theme_name=ui_theme,
+                        )
+                    except Exception:
+                        continue
+                    code_blob = code_cave.prefix_bytes + code_part
+                    data_blob = data_cave.prefix_bytes + data_part
+                    if len(code_blob) <= code_cave.size and len(data_blob) <= data_cave.size:
+                        chosen_cave = code_cave
+                        chosen_blobs = [(code_cave, code_blob), (data_cave, data_blob)]
+                        effective_mode = try_mode
+                        split_used = True
+                        break
+                if chosen_cave is not None:
+                    break
+            if chosen_cave is not None:
+                break
     if effective_mode != patch_mode:
+        fallback_len = len(chosen_blobs[0][1]) if chosen_blobs else 0
         safety_notes.append(
-            f"Requested vivid-ui payload exceeded available donor region size; fell back to dual-button watchdog-safe minimal mode ({len(payload)} B)."
+            f"Requested vivid-ui payload exceeded available donor region size; fell back to dual-button watchdog-safe minimal mode ({fallback_len} B)."
         )
     if chosen_cave is None:
         missing.append("No verified executable code donor region large enough for the injected boot menu payload.")
@@ -272,35 +311,71 @@ def _plan_modern_text_boot_menu(
             charging_warnings=charging_warnings,
         )
 
-    cave_orig = session.addr_space.read_bytes(chosen_cave.address, len(payload))
-    if cave_orig is None:
-        missing.append(f"Code cave 0x{chosen_cave.address:08x} is not file-backed.")
-        return IntegrationPlan(
-            ready=False,
-            strategy="MODERN_TEXT_BOOT_MENU",
-            integration_address=hook.site_addr,
-            integration_file_offset=session.addr_space.va_to_file_offset(hook.site_addr),
-            integration_isa=InstructionSet.THUMB,
-            branch_target_address=cave_entry_va,
-            original_bytes_hex=hook_orig.hex(),
-            original_instruction=hook.original_instruction,
-            replacement_bytes_hex=None,
-            replacement_instruction=None,
-            missing_dependencies=missing,
-            charging_warnings=charging_warnings,
+    extra_patches: List[Dict[str, Any]] = []
+    for idx, (cave, blob) in enumerate(chosen_blobs):
+        cave_orig = session.addr_space.read_bytes(cave.address, len(blob))
+        if cave_orig is None:
+            missing.append(f"Code cave 0x{cave.address:08x} is not file-backed.")
+            return IntegrationPlan(
+                ready=False,
+                strategy="MODERN_TEXT_BOOT_MENU",
+                integration_address=hook.site_addr,
+                integration_file_offset=session.addr_space.va_to_file_offset(hook.site_addr),
+                integration_isa=InstructionSet.THUMB,
+                branch_target_address=cave_entry_va,
+                original_bytes_hex=hook_orig.hex(),
+                original_instruction=hook.original_instruction,
+                replacement_bytes_hex=None,
+                replacement_instruction=None,
+                missing_dependencies=missing,
+                charging_warnings=charging_warnings,
+            )
+        extra_patches.append(
+            {
+                "name": "modern_text_boot_menu_payload" if idx == 0 else "modern_text_boot_menu_payload_data",
+                "address": cave.address,
+                "file_offset": cave.file_offset,
+                "size": len(blob),
+                "isa": InstructionSet.THUMB.value,
+                "original_sha256": hashlib.sha256(cave_orig).hexdigest(),
+                "replacement_bytes_hex": blob.hex(),
+                "replacement_sha256": hashlib.sha256(blob).hexdigest(),
+                "region": cave.region_name,
+            }
         )
-
-    extra_patch = {
-        "name": "modern_text_boot_menu_payload",
-        "address": chosen_cave.address,
-        "file_offset": chosen_cave.file_offset,
-        "size": len(payload),
-        "isa": InstructionSet.THUMB.value,
-        "original_sha256": hashlib.sha256(cave_orig).hexdigest(),
-        "replacement_bytes_hex": payload.hex(),
-        "replacement_sha256": hashlib.sha256(payload).hexdigest(),
-        "region": chosen_cave.region_name,
-    }
+    payload = chosen_blobs[0][1]
+    hook_ranges = [(hook.site_addr, hook.site_addr + len(hook_orig))]
+    hook_ranges.extend((cave.address, cave.address + len(blob)) for cave, blob in chosen_blobs)
+    legacy_hook_targets = find_preexisting_menu_hooks(report, session.addr_space, session.disassembler, prim)
+    for tgt in legacy_hook_targets:
+        if any(lo <= tgt < hi for lo, hi in hook_ranges):
+            continue
+        orig_legacy = session.addr_space.read_bytes(tgt, 4)
+        legacy_fo = session.addr_space.va_to_file_offset(tgt)
+        if orig_legacy is None or len(orig_legacy) != 4 or legacy_fo is None:
+            continue
+        legacy_stub = b"\x00\x20\x70\x47"
+        if orig_legacy == legacy_stub:
+            continue
+        extra_patches.append(
+            {
+                "name": "legacy_boot_menu_stub" if len(extra_patches) == 2 else f"legacy_boot_menu_stub_{len(extra_patches) - 1}",
+                "address": tgt,
+                "file_offset": legacy_fo,
+                "size": 4,
+                "isa": InstructionSet.THUMB.value,
+                "original_sha256": hashlib.sha256(orig_legacy).hexdigest(),
+                "replacement_bytes_hex": legacy_stub.hex(),
+                "replacement_sha256": hashlib.sha256(legacy_stub).hexdigest(),
+                "region": "pre-existing legacy boot menu hook",
+            }
+        )
+        hook_ranges.append((tgt, tgt + 4))
+        safety_notes.append(
+            f"Detected a pre-existing boot menu hook at 0x{tgt:08x} (called from boot_mode_select before "
+            f"app_mt_boot_init) and replaced its first 4 bytes with a return-0 stub so the Sunset Arcade menu is "
+            f"reached instead of the old text menu."
+        )
 
     safety_notes.append(
         f"Hook site 0x{hook.site_addr:08x} is in the boot application initializer and replaces the two-instruction "
@@ -331,6 +406,14 @@ def _plan_modern_text_boot_menu(
         f"({chosen_cave.region_name}, {chosen_cave.size} bytes), outside the boot/normal-fastboot path and not inside "
         f"a referenced data table. {donor_impact}"
     )
+    if split_used and len(chosen_blobs) > 1:
+        data_cave, data_blob = chosen_blobs[1]
+        safety_notes.append(
+            f"The vivid UI payload is split across two verified donor regions because no single cave was large enough: "
+            f"executable code at 0x{chosen_cave.address:08x} ({len(payload)} B) and read-only UI tables/strings at "
+            f"0x{data_cave.address:08x} ({len(data_blob)} B, {data_cave.region_name}). The code references the data "
+            f"region directly through absolute addresses, so no extra relocation or writable memory is required."
+        )
     safety_notes.append(
         f"The menu loop calls the discovered watchdog restart routine 0x{prim.wdt_restart_addr:08x} on every poll and "
         f"key-hold wait iteration so the hardware watchdog cannot reset the device while the menu is displayed."
@@ -350,7 +433,7 @@ def _plan_modern_text_boot_menu(
         missing_dependencies=missing,
         charging_warnings=charging_warnings,
         safety_notes=safety_notes,
-        extra_patches=[extra_patch],
+        extra_patches=extra_patches,
     )
 
 

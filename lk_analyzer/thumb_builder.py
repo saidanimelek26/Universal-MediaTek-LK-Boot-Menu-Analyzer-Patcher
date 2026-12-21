@@ -13,6 +13,8 @@ class Thumb2Builder:
         self.literals: List[Tuple[str, int]] = []
         self.lit_labels: Dict[int, str] = {}
         self.label_literals: List[Tuple[str, str]] = []
+        self.tail_reloc_label: str | None = None
+        self.tail_reloc_base: int = 0
 
     @property
     def pc(self) -> int:
@@ -179,6 +181,9 @@ class Thumb2Builder:
 
     def mov32(self, rd: int, value: int) -> None:
         val32 = value & 0xFFFFFFFF
+        if rd < 8 and val32 <= 0xFF:
+            self.movs_imm(rd, val32)
+            return
         self.movw(rd, val32 & 0xFFFF)
         if val32 > 0xFFFF:
             self.movt(rd, (val32 >> 16) & 0xFFFF)
@@ -188,6 +193,10 @@ class Thumb2Builder:
         self.movw(rd, 0)
         self.movt(rd, 0)
         self.fixups.append((off, "mov32", target_label, rd))
+
+    def relocate_tail(self, start_label: str, new_base_va: int) -> None:
+        self.tail_reloc_label = start_label
+        self.tail_reloc_base = new_base_va
 
     def str_post4(self, rt: int, rn: int) -> None:
         self.emit32(0xF840 | (rn & 0xF), ((rt & 0xF) << 12) | 0x0B04)
@@ -290,11 +299,23 @@ class Thumb2Builder:
             self.label(lit_lbl)
             self.emit_word(self.labels[target_lbl])
 
+        reloc_start: int | None = None
+        if self.tail_reloc_label is not None:
+            if self.tail_reloc_label not in self.labels:
+                raise ValueError(f"Unresolved tail relocation label: {self.tail_reloc_label}")
+            reloc_start = self.labels[self.tail_reloc_label]
+
+        def _label_va(name: str) -> int:
+            va = self.labels[name]
+            if reloc_start is not None and va >= reloc_start:
+                return self.tail_reloc_base + (va - reloc_start)
+            return va
+
         for off, kind, lbl, arg in self.fixups:
             if lbl not in self.labels:
                 raise ValueError(f"Unresolved Thumb-2 label: {lbl}")
             ins_va = self.base_va + off
-            tgt_va = self.labels[lbl]
+            tgt_va = _label_va(lbl)
             if kind == "ldr_pc":
                 aligned_pc = (ins_va + 4) & ~3
                 delta = tgt_va - aligned_pc
