@@ -201,7 +201,7 @@ def make_patch_config(session: _StubSession, cert_mode: str = "auto") -> dict:
         "CONFIG_ARCH": "ARM32",
         "CONFIG_IMAGE_BASE_ADDR": f"0x{BASE_VA:08x}",
         "CONFIG_PATCH_MODE": "minimal",
-        "CONFIG_PATCH_UI_THEME": "neon",
+        "CONFIG_PATCH_UI_THEME": "sunset",
         "CONFIG_PATCH_AUTO_BOOT_MENU": True,
         "CONFIG_PATCH_CERT_BYPASS": cert_mode,
         "CONFIG_PATCH_STRATEGY": "TEST_ONLY",
@@ -576,7 +576,7 @@ class PatcherCertBypassIntegrationTests(unittest.TestCase):
         ):
             res = apply_vivid_ui_patch(
                 self.session,
-                theme_name="neon",
+                theme_name="sunset",
                 output_path=str(out_path),
                 backup_dir=str(self.tmp / "vivid_backups"),
                 include_auto_menu_trigger=False,

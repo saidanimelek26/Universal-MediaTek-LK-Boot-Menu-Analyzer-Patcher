@@ -11,7 +11,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lk_analyzer import modern_menu as mm
-from lk_analyzer.themes import VIVID_THEMES
+from lk_analyzer.arch import DisassemblerBackend
+from lk_analyzer.models import Architecture, InstructionSet
+from lk_analyzer.themes import DEFAULT_THEME, VIVID_THEMES
 
 
 def make_primitives(pixel: bool = True, scale: int = 2) -> mm.ModernTextMenuPrimitives:
@@ -58,49 +60,85 @@ def make_primitives(pixel: bool = True, scale: int = 2) -> mm.ModernTextMenuPrim
 
 
 class ModernMenuLayoutTests(unittest.TestCase):
-    def test_vivid_payload_builds_for_all_scales_and_themes(self) -> None:
+    def test_only_sunset_arcade_theme_is_available(self) -> None:
+        self.assertEqual(DEFAULT_THEME, "sunset")
+        self.assertEqual(sorted(VIVID_THEMES), ["sunset"])
+        self.assertIn("Sunset Arcade", VIVID_THEMES["sunset"].description)
+
+    def test_vivid_payload_builds_for_all_scales(self) -> None:
         for scale in (1, 2, 3, 4):
             for pixel in (True, False):
-                for theme in sorted(VIVID_THEMES):
-                    with self.subTest(scale=scale, pixel=pixel, theme=theme):
-                        prim = make_primitives(pixel=pixel, scale=scale)
-                        code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES[theme])
-                        self.assertGreater(len(code), 900)
-                        self.assertLess(len(code), 2000)
-                        self.assertEqual(code[:2], b"\x2d\xe9")
+                with self.subTest(scale=scale, pixel=pixel):
+                    prim = make_primitives(pixel=pixel, scale=scale)
+                    code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES[DEFAULT_THEME])
+                    self.assertGreater(len(code), 2000)
+                    self.assertLess(len(code), 6000)
+                    self.assertEqual(code[:2], b"\x2d\xe9")
+        self.assertEqual(mm.MENU_AUTO_BOOT_SECONDS, 7)
 
-    def test_vivid_payload_contains_centered_texts(self) -> None:
+    def test_sunset_arcade_texts_and_removed_footer(self) -> None:
         prim = make_primitives(pixel=True, scale=2)
-        code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES["emerald"])
+        code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES[DEFAULT_THEME])
         for text in (
-            b"BOOT MENU | SELECT MODE\x00",
-            b"VOL+: Up  |  VOL-: Down  |  PWR: Select\x00",
-            b">> [ 1. RECOVERY MODE ] <<\x00",
-            b">> [ 2. FASTBOOT MODE ] <<\x00",
-            b">> [ 3. NORMAL BOOT ] <<\x00",
-            b"[ 1. RECOVERY MODE ]\x00",
-            b"[ 2. FASTBOOT MODE ]\x00",
-            b"[ 3. NORMAL BOOT ]\x00",
+            b"DEVELOPED BY MELEK SAIDANI\x00",
+            b"B  O  O  T    M  E  N  U\x00",
+            b"CHOOSE YOUR BOOT PATH\x00",
+            b" MANUAL SELECT \x00",
+            b"SELECTED\x00",
+            b">>\x00",
+            b"RECOVERY\x00",
+            b"FASTBOOT\x00",
+            b"NORMAL BOOT\x00",
+            b"ORANGEFOX RECOVERY\x00",
+            b"USB FLASH AND SERVICE MODE\x00",
+            b"START ANDROID SYSTEM\x00",
             b"Starting Recovery...\x00",
             b"Starting Fastboot...\x00",
             b"Starting System...\x00",
         ):
             self.assertIn(text, code)
-        self.assertNotIn(b"  BOOT MENU | SELECT MODE   \x00", code)
-        for s in (
+        for sec in range(1, mm.MENU_AUTO_BOOT_SECONDS + 1):
+            self.assertIn(f"AUTO BOOT IN {sec}s\x00".encode(), code)
+        for removed in (
             b"BOOT MENU | SELECT MODE",
-            b"VOL+: Up  |  VOL-: Down  |  PWR: Select",
-            b">> [ 2. FASTBOOT MODE ] <<",
-            b"Starting Fastboot...",
+            b"VOL+",
+            b"VOL-",
+            b"PWR: Select",
+            b"MEDIATEK LITTLE KERNEL",
+            b"RECOVERY MODE",
+            b"FASTBOOT MODE",
+            b"1. RECOVERY",
         ):
-            self.assertIn(struct.pack("<I", len(s) * 16 // 2), code)
+            self.assertNotIn(removed, code)
+        dis = DisassemblerBackend(Architecture.ARM32)
+        insns = list(dis.disasm_range(code, 0x4C40C2BC, InstructionSet.THUMB, detail=False))
+        mnemonics = {f"{i.mnemonic} {i.op_str}" for i in insns}
+        for s in (b"DEVELOPED BY MELEK SAIDANI", b"B  O  O  T    M  E  N  U", b"CHOOSE YOUR BOOT PATH"):
+            self.assertIn(f"movw r1, #{hex(len(s) * 16 // 2)}", mnemonics)
+        self.assertIn(struct.pack("<I", len(b"Starting Fastboot...") * 16 // 2), code)
 
-    def test_vivid_payload_modes_table_and_g_boot_mode_literal(self) -> None:
+    def test_vivid_payload_modes_timer_and_addresses(self) -> None:
         prim = make_primitives(pixel=True, scale=2)
-        code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES["emerald"])
-        modes = bytes([2, 0x63, 0, 0]) + b"BOOT MENU | SELECT MODE\x00"
-        self.assertIn(modes, code)
-        self.assertIn(struct.pack("<I", 0x4C57B5A8), code)
+        code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES[DEFAULT_THEME])
+        self.assertIn(bytes([2, 0x63, 0, 0]) + bytes((124, 200, 237, 254)), code)
+        dis = DisassemblerBackend(Architecture.ARM32)
+        insns = list(dis.disasm_range(code, 0x4C40C2BC, InstructionSet.THUMB, detail=False))
+        mnemonics = {f"{i.mnemonic} {i.op_str}" for i in insns}
+        self.assertIn("movw r2, #0xb5a8", mnemonics)
+        self.assertIn("movt r2, #0x4c57", mnemonics)
+        bl_targets = {i.op_str for i in insns if i.mnemonic == "bl"}
+        self.assertIn("#0x4c45f460", bl_targets)
+        self.assertIn("#0x4c42baa0", bl_targets)
+        self.assertIn("#0x4c43e698", bl_targets)
+        self.assertIn("#0x4c4044b4", bl_targets)
+        self.assertIn("#0x4c45eef0", bl_targets)
+
+    def test_vivid_payload_uses_short_descriptions_on_large_scale(self) -> None:
+        prim = make_primitives(pixel=True, scale=4)
+        code = mm._build_vivid_argb8888_payload(prim, 0x4C40C2BC, VIVID_THEMES[DEFAULT_THEME])
+        self.assertIn(b"USB FLASH SERVICE\x00", code)
+        self.assertIn(b"ANDROID SYSTEM\x00", code)
+        self.assertNotIn(b"USB FLASH AND SERVICE MODE\x00", code)
 
 
 class VolumePromptHelperTests(unittest.TestCase):

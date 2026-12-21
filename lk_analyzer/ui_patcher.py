@@ -14,7 +14,7 @@ from .engine import AnalysisSession
 from .integration_planner import plan_boot_menu_integration
 from .models import Architecture, InstructionSet
 from .thumb_builder import Thumb2Builder as _Thumb2Builder
-from .themes import VIVID_THEMES, UIThemePalette
+from .themes import DEFAULT_THEME, VIVID_THEMES, UIThemePalette
 
 
 @dataclass
@@ -696,7 +696,7 @@ def build_vivid_menu_payload(
 
 def apply_vivid_ui_patch(
     session: AnalysisSession,
-    theme_name: str = "neon",
+    theme_name: str = DEFAULT_THEME,
     output_path: Optional[str] = None,
     backup_dir: Optional[str] = None,
     include_auto_menu_trigger: bool = True,
@@ -1009,7 +1009,7 @@ def export_ui_patch_report_md(result: UIPatchResult, output_path: str) -> str:
     st = result.verification_stages
 
     lines = [
-        "# MediaTek LK Vivid Graphical Boot Menu UI Patch Report",
+        "# MediaTek LK Vivid Boot Menu UI Patch Report",
         "",
         f"- **Mode:** `{mode_s}`",
         f"- **Success:** `{result.success}`",

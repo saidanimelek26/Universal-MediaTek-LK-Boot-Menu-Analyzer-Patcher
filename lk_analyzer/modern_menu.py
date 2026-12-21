@@ -16,9 +16,10 @@ from .models import (
     RegionKind,
 )
 from .regions import AddressSpace
-from .themes import VIVID_THEMES, UIThemePalette, rgb565_to_argb8888
+from .themes import DEFAULT_THEME, SUNSET_ARCADE, UIThemePalette, VIVID_THEMES
 from .thumb_builder import Thumb2Builder
 
+MENU_AUTO_BOOT_SECONDS = 7
 _BRANCH_TARGET_RE = re.compile(r"#(0x[0-9a-fA-F]+|\d+)$")
 _IMM_RE = re.compile(r"^#(0x[0-9a-fA-F]+|\d+)$")
 _LDR_PC_RE = re.compile(r"^(r\d+|ip|lr|sl|fp|sb),\s*\[pc(?:,\s*#(-?0x[0-9a-fA-F]+|-?\d+))?\]$")
@@ -2437,157 +2438,141 @@ def _build_vivid_argb8888_payload(
     assert prim.bgx_var is not None
     assert prim.eorx_var is not None
 
+    pal = SUNSET_ARCADE
     scale = prim.text_font_scale if prim.text_font_scale in (1, 2, 3, 4) else 2
-    char_w = 8 * scale
-    glyph_h = 16 * scale
-    hdr_h = 112
-    ftr_h = 96
-    card_text_pad = max(0, (64 - glyph_h) // 2)
-    title_text = b"BOOT MENU | SELECT MODE"
-    footer_text = b"VOL+: Up  |  VOL-: Down  |  PWR: Select"
-    card_texts = (
-        b">> [ 1. RECOVERY MODE ] <<",
-        b">> [ 2. FASTBOOT MODE ] <<",
-        b">> [ 3. NORMAL BOOT ] <<",
-        b"[ 1. RECOVERY MODE ]",
-        b"[ 2. FASTBOOT MODE ]",
-        b"[ 3. NORMAL BOOT ]",
-    )
-    cfm_texts = (
-        b"Starting Recovery...",
-        b"Starting Fastboot...",
-        b"Starting System...",
-    )
-    card_halfw = [len(s) * char_w // 2 for s in card_texts]
-    card_lens = [len(s) for s in card_texts]
-    cfm_halfw = [len(s) * char_w // 2 for s in cfm_texts]
-    cfm_lens = [len(s) for s in cfm_texts]
-    title_halfw = len(title_text) * char_w // 2
-    footer_halfw = len(footer_text) * char_w // 2
+    cw = 8 * scale
+    gh = 16 * scale
+    pwr_off = prim.key_power_offset if prim.key_power_offset is not None else prim.key_up_offset
 
-    c_bg = rgb565_to_argb8888(theme.bg)
-    c_hdr_bg = rgb565_to_argb8888(theme.header_bg)
-    c_hdr_fg = rgb565_to_argb8888(theme.header_fg)
-    c_accent = rgb565_to_argb8888(theme.accent_bar)
-    c_ftr_bg = rgb565_to_argb8888(theme.footer_bg)
-    c_ftr_fg = rgb565_to_argb8888(theme.footer_fg)
-    c_unsel_bg = rgb565_to_argb8888(theme.card_unsel_bg)
-    c_unsel_fg = rgb565_to_argb8888(theme.card_unsel_fg)
-    c_sel_border = rgb565_to_argb8888(theme.card_sel_border)
-    c_sel_fg = rgb565_to_argb8888(theme.card_sel_fg)
-    c_rec_bg = rgb565_to_argb8888(theme.card_recovery_bg)
-    c_fb_bg = rgb565_to_argb8888(theme.card_fastboot_bg)
-    c_norm_bg = rgb565_to_argb8888(theme.card_normal_bg)
+    credit_text = b"DEVELOPED BY MELEK SAIDANI"
+    title_text = b"B  O  O  T    M  E  N  U"
+    sub_text = b"CHOOSE YOUR BOOT PATH"
+    selected_text = b"SELECTED"
+    chev_text = b">>"
+    manual_text = b" MANUAL SELECT "
+    timer_texts = tuple(f"AUTO BOOT IN {sec}s".encode() for sec in range(1, MENU_AUTO_BOOT_SECONDS + 1))
+    labels = (b"RECOVERY", b"FASTBOOT", b"NORMAL BOOT")
+    if cw >= 28:
+        descs = (b"ORANGEFOX RECOVERY", b"USB FLASH SERVICE", b"ANDROID SYSTEM")
+    elif cw >= 24:
+        descs = (b"ORANGEFOX RECOVERY", b"USB FLASH SERVICE", b"START ANDROID SYSTEM")
+    else:
+        descs = (b"ORANGEFOX RECOVERY", b"USB FLASH AND SERVICE MODE", b"START ANDROID SYSTEM")
+    cfm_texts = (b"Starting Recovery...", b"Starting Fastboot...", b"Starting System...")
+    star_specs = (
+        (0.09, 0.11, 6, 0),
+        (0.91, 0.10, 5, 1),
+        (0.17, 0.21, 4, 2),
+        (0.82, 0.20, 5, 3),
+        (0.06, 0.33, 4, 1),
+        (0.94, 0.35, 6, 0),
+        (0.13, 0.46, 5, 3),
+        (0.87, 0.44, 4, 2),
+        (0.22, 0.09, 3, 3),
+        (0.78, 0.07, 3, 1),
+        (0.08, 0.58, 4, 2),
+        (0.92, 0.56, 5, 0),
+    )
+    sun_half_frac = (124, 200, 237, 254, 254, 237, 200, 124)
+    star_table = bytearray()
+    for fx, fy, sz, ci in star_specs:
+        star_table += bytes((int(round(fx * 256)) & 0xFF, int(round(fy * 256)) & 0xFF, sz & 0xFF, ci & 0xFF))
+
+    credit_halfw = len(credit_text) * cw // 2
+    title_halfw = len(title_text) * cw // 2
+    sub_halfw = len(sub_text) * cw // 2
+
+    topbar_h = max(8, gh // 2)
+    credit_y = gh
+    title_y = credit_y + gh + 12
+    shadow_off = max(2, gh // 8)
+    stripe_y = title_y + gh + 8
+    stripe_h = max(4, gh // 5)
+    sub_y = stripe_y + stripe_h + 14
+    pill_y = sub_y + gh + 16
+    pill_outer_h = gh + 24
+    timer_len = max(len(s) for s in timer_texts)
+    pill_outer_w = (max(timer_len, len(manual_text)) + 4) * cw
+    pill_border = max(3, gh // 8)
+    pill_inner_y = pill_y + pill_border
+    pill_inner_h = pill_outer_h - 2 * pill_border
+    pill_inner_w = pill_outer_w - 2 * pill_border
+    pill_outer_halfw = pill_outer_w // 2
+    pill_inner_halfw = pill_inner_w // 2
+    timer_halfw = timer_len * cw // 2
+    timer_shift = 4
+    stripe_seg_w = 6 * cw
+
+    margin_q = 3
+    num_w_q = 12
+    card_h = gh * 11 // 2
+    gap = gh * 5 // 4
+    step = card_h + gap
+    half_total = (3 * card_h + 2 * gap) // 2
+    base_center_off = gh * 5 - half_total
+    border = max(3, gh // 6)
+    inner_h = card_h - 2 * border
+    row_gap = gh * 3 // 4
+    label_dy = border + (inner_h - (gh * 2 + row_gap)) // 2
+    desc_dy = label_dy + gh + row_gap
+    num_dy = border + (inner_h - gh) // 2
+    chev_dy = border + (inner_h - gh) // 2 + gh // 3
+    pill_dy = border + 7
+    pill_h = gh + 12
+    pill_inset = max(12, gh * 5 // 8)
+    pill_pad_x = max(8, gh * 3 // 8)
+    pill_w = 8 * cw + 2 * pill_pad_x
+    pill_text_dy = pill_dy + (pill_h - gh) // 2
+    text_pad = max(cw, gh * 3 // 4)
+    chev_pad = max(16, gh * 3 // 4)
+    band_h = inner_h // 3
 
     b = Thumb2Builder(base_va)
+    skip_counter = [0]
+
+    def far_bcc(cond: int, label: str) -> None:
+        skip_counter[0] += 1
+        skip = f"__skip_{skip_counter[0]}"
+        b.bcc_label(cond ^ 1, skip)
+        b.b_w_label(label)
+        b.label(skip)
+
     b.push_w(0x4FF8)
 
-    b.ldr_lit(2, prim.g_boot_mode_addr)
+    b.mov32(2, prim.g_boot_mode_addr)
     b.ldr_imm(3, 2, 0)
     b.cmp_imm(3, 0)
-    b.bcc_label(0, "go_menu")
+    far_bcc(0, "go_menu")
     b.movs_imm(0, 0)
     b.add_sp_imm(4)
     b.pop_w(0x8FF0)
 
     b.label("go_menu")
     if prim.wdt_mode_reg is not None:
-        b.ldr_lit(2, prim.wdt_mode_reg)
+        b.mov32(2, prim.wdt_mode_reg)
         b.ldr_imm(3, 2, 0)
         b.str_sp_imm(3, 0)
     if prim.wdt_disable_addr is not None:
         b.bl_abs(prim.wdt_disable_addr)
     b.bl_abs(prim.wdt_restart_addr)
 
-    b.ldr_lit(4, prim.key_struct_addr)
-    b.ldr_lit(3, prim.pgd_ptr_var)
+    b.mov32(4, prim.key_struct_addr)
+    b.mov32(3, prim.pgd_ptr_var)
     b.ldr_imm(8, 3, 0)
     b.ldr_imm(10, 8, 0x38)
     b.ldr_imm(9, 8, 0x3C)
+    b.mov_reg(11, 10)
+    b.lsrs_imm(11, 11, 6)
+    b.movs_imm(5, 2)
+    b.movs_imm(6, MENU_AUTO_BOOT_SECONDS)
+    b.movs_imm(7, 0)
 
-    b.mov_reg(0, 9)
-    b.lsrs_imm(6, 0, 5)
-    b.subs_imm(6, 7)
-
-    b.mov_reg(0, 10)
-    b.lsrs_imm(11, 0, 3)
-
-    b.movs_imm(5, 0)
-
-    b.ldr_lit(0, c_bg)
-    b.mov_reg(12, 0)
-    b.movs_imm(0, 0)
-    b.mov_reg(1, 9)
-    b.movs_imm(2, 0)
-    b.mov_reg(3, 10)
-    b.bl_label("fill_box")
-
-    b.ldr_lit(0, c_hdr_bg)
-    b.mov_reg(12, 0)
-    b.movs_imm(0, 0)
-    b.movs_imm(1, hdr_h)
-    b.movs_imm(2, 0)
-    b.mov_reg(3, 10)
-    b.bl_label("fill_box")
-
-    b.ldr_lit(0, c_accent)
-    b.mov_reg(12, 0)
-    b.movs_imm(0, hdr_h)
-    b.movs_imm(1, 8)
-    b.movs_imm(2, 0)
-    b.mov_reg(3, 10)
-    b.bl_label("fill_box")
-
-    b.ldr_lit(0, c_hdr_fg)
-    b.ldr_lit(1, c_hdr_bg)
-    b.bl_label("set_color")
-    if prim.cursor_is_pixel_xy:
-        b.mov_reg(0, 10)
-        b.lsrs_imm(0, 0, 1)
-        b.ldr_lit(2, title_halfw)
-        b.subs_reg(0, 0, 2)
-        b.movs_imm(1, max(0, (hdr_h - glyph_h) // 2))
-    else:
-        b.movs_imm(0, 2)
-        b.mov_reg(1, 10)
-        b.lsrs_imm(1, 1, 3)
-        b.subs_imm(1, len(title_text))
-        b.lsrs_imm(1, 1, 1)
-    b.bl_abs(prim.video_set_cursor_addr)
-    b.adr_label(0, "str_hdr")
-    b.bl_abs(prim.video_printf_addr)
-
-    b.ldr_lit(0, c_ftr_bg)
-    b.mov_reg(12, 0)
-    b.mov_reg(0, 9)
-    b.subs_imm(0, ftr_h)
-    b.movs_imm(1, ftr_h)
-    b.movs_imm(2, 0)
-    b.mov_reg(3, 10)
-    b.bl_label("fill_box")
-
-    b.ldr_lit(0, c_ftr_fg)
-    b.ldr_lit(1, c_ftr_bg)
-    b.bl_label("set_color")
-    if prim.cursor_is_pixel_xy:
-        b.mov_reg(0, 10)
-        b.lsrs_imm(0, 0, 1)
-        b.ldr_lit(2, footer_halfw)
-        b.subs_reg(0, 0, 2)
-        b.mov_reg(1, 9)
-        b.subs_imm(1, ftr_h - max(0, (ftr_h - glyph_h) // 2))
-    else:
-        b.mov_reg(0, 9)
-        b.lsrs_imm(0, 0, 4)
-        b.subs_imm(0, 3)
-        b.mov_reg(1, 10)
-        b.lsrs_imm(1, 1, 3)
-        b.subs_imm(1, len(footer_text))
-        b.lsrs_imm(1, 1, 1)
-    b.bl_abs(prim.video_set_cursor_addr)
-    b.adr_label(0, "str_ftr")
-    b.bl_abs(prim.video_printf_addr)
-
+    b.bl_label("draw_bg")
+    b.bl_label("draw_stars")
+    b.bl_label("draw_sun")
+    b.bl_label("draw_topbar")
+    b.bl_label("draw_header")
+    b.bl_label("draw_timer")
     b.bl_label("draw_cards")
 
     if prim.backlight_on_addr is not None:
@@ -2597,49 +2582,57 @@ def _build_vivid_argb8888_payload(
         b.movw(0, 0x0FFF)
         b.bl_abs(prim.display_set_backlight_addr)
 
-    pwr_off = prim.key_power_offset if prim.key_power_offset is not None else prim.key_up_offset
-
     b.label("wait_init_rel")
     b.bl_abs(prim.wdt_restart_addr)
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "init_delay")
+    far_bcc(1, "wait_init_delay")
     b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "init_delay")
+    far_bcc(1, "wait_init_delay")
     b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.cmp_imm(0, 0)
-    b.bcc_label(0, "poll_loop")
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(0, "poll_loop")
-    b.label("init_delay")
+    far_bcc(1, "wait_init_delay")
+    b.b_w_label("poll_loop")
+    b.label("wait_init_delay")
     b.movs_imm(0, 20)
     b.bl_abs(prim.delay_ms_addr)
-    b.b_label("wait_init_rel")
+    b.b_w_label("wait_init_rel")
 
     b.label("poll_loop")
     b.bl_abs(prim.wdt_restart_addr)
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "nav_rel")
+    far_bcc(1, "nav_rel")
     b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "ok_rel")
+    far_bcc(1, "ok_rel")
     b.ldrh_imm(0, 4, prim.key_up_offset)
-    b.cmp_imm(0, 0)
-    b.bcc_label(0, "poll_delay")
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "up_rel")
-    b.label("poll_delay")
-    b.movs_imm(0, 20)
+    far_bcc(1, "up_rel")
+    b.cmp_imm(6, 0)
+    far_bcc(0, "poll_delay")
+    b.movs_imm(0, 50)
     b.bl_abs(prim.delay_ms_addr)
-    b.b_label("poll_loop")
+    b.adds_imm(7, 1)
+    b.cmp_imm(7, 20)
+    far_bcc(11, "poll_loop")
+    b.movs_imm(7, 0)
+    b.subs_imm(6, 1)
+    far_bcc(0, "auto_boot")
+    b.bl_label("draw_timer")
+    b.b_w_label("poll_loop")
+
+    b.label("poll_delay")
+    b.movs_imm(0, 50)
+    b.bl_abs(prim.delay_ms_addr)
+    b.b_w_label("poll_loop")
 
     b.label("nav_rel")
     b.bl_abs(prim.wdt_restart_addr)
@@ -2648,14 +2641,17 @@ def _build_vivid_argb8888_payload(
     b.ldrh_imm(0, 4, prim.key_down_offset)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "nav_rel")
+    far_bcc(1, "nav_rel")
+    b.movs_imm(6, 0)
+    b.movs_imm(7, 0)
+    b.bl_label("draw_timer")
     b.adds_imm(5, 1)
     b.cmp_imm(5, 3)
-    b.bcc_label(11, "sel_ok")
+    b.bcc_label(11, "nav_ok")
     b.movs_imm(5, 0)
-    b.label("sel_ok")
+    b.label("nav_ok")
     b.bl_label("draw_cards")
-    b.b_label("poll_loop")
+    b.b_w_label("poll_loop")
 
     b.label("up_rel")
     b.bl_abs(prim.wdt_restart_addr)
@@ -2664,14 +2660,19 @@ def _build_vivid_argb8888_payload(
     b.ldrh_imm(0, 4, prim.key_up_offset)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "up_rel")
+    far_bcc(1, "up_rel")
+    b.movs_imm(6, 0)
+    b.movs_imm(7, 0)
+    b.bl_label("draw_timer")
     b.cmp_imm(5, 0)
     b.bcc_label(1, "up_dec")
     b.movs_imm(5, 2)
-    b.b_label("sel_ok")
+    b.b_w_label("up_apply")
     b.label("up_dec")
     b.subs_imm(5, 1)
-    b.b_label("sel_ok")
+    b.label("up_apply")
+    b.bl_label("draw_cards")
+    b.b_w_label("poll_loop")
 
     b.label("ok_rel")
     b.bl_abs(prim.wdt_restart_addr)
@@ -2680,177 +2681,576 @@ def _build_vivid_argb8888_payload(
     b.ldrh_imm(0, 4, pwr_off)
     b.bl_abs(prim.key_detect_addr)
     b.cmp_imm(0, 0)
-    b.bcc_label(1, "ok_rel")
+    far_bcc(1, "ok_rel")
+    b.b_w_label("confirm_go")
 
-    b.ldr_lit(0, c_bg)
-    b.mov_reg(12, 0)
-    b.movs_imm(0, 0)
-    b.mov_reg(1, 9)
-    b.movs_imm(2, 0)
-    b.mov_reg(3, 10)
-    b.bl_label("fill_box")
+    b.label("auto_boot")
+    b.movs_imm(5, 2)
 
-    b.ldr_lit(0, c_sel_border)
-    b.ldr_lit(1, c_bg)
-    b.bl_label("set_color")
-    if prim.cursor_is_pixel_xy:
-        b.lsls_imm(0, 5, 2)
-        b.adr_label(2, "tbl_cfm_halfw")
-        b.ldr_reg(2, 2, 0)
-        b.mov_reg(0, 10)
-        b.lsrs_imm(0, 0, 1)
-        b.subs_reg(0, 0, 2)
-        b.mov_reg(1, 6)
-        b.adds_imm(1, 6)
-        b.lsls_imm(1, 1, 4)
-        if card_text_pad != 24:
-            b.subs_imm(1, 24 - card_text_pad)
-    else:
-        b.mov_reg(0, 6)
-        b.adds_imm(0, 6)
-        b.lsls_imm(2, 5, 2)
-        b.adr_label(3, "tbl_cfm_len")
-        b.ldr_reg(2, 3, 2)
-        b.mov_reg(1, 10)
-        b.lsrs_imm(1, 1, 3)
-        b.subs_reg(1, 1, 2)
-        b.lsrs_imm(1, 1, 1)
-    b.bl_abs(prim.video_set_cursor_addr)
-
-    b.adr_label(0, "str_cfm")
-    b.movs_imm(1, 29)
-    b.muls(1, 5)
-    b.adds_reg(0, 0, 1)
-    b.bl_abs(prim.video_printf_addr)
-
-    b.ldr_lit(0, 0xFFFFFFFF)
-    b.ldr_lit(1, 0xFF000000)
-    b.bl_label("set_color")
-
-    b.adr_label(3, "tbl_modes")
-    b.ldrb_reg(2, 3, 5)
-    b.ldr_lit(3, prim.g_boot_mode_addr)
-    b.str_imm(2, 3, 0)
-
+    b.label("confirm_go")
     b.bl_abs(prim.wdt_restart_addr)
+    b.mov32(0, 0)
+    b.mov_reg(1, 9)
+    b.mov32(2, 0)
+    b.mov_reg(3, 10)
+    b.mov32(12, pal.confirm_bg)
+    b.bl_label("fill_box")
+    b.bl_label("draw_topbar")
+    b.lsls_imm(2, 5, 5)
+    b.mov32_label(1, "tbl_cfm")
+    b.adds_reg(2, 1, 2)
+    b.lsls_imm(3, 5, 2)
+    b.mov32_label(0, "tbl_cfm_colors")
+    b.adds_reg(3, 0, 3)
+    b.ldr_imm(3, 3, 0)
+    b.lsls_imm(0, 5, 2)
+    b.mov32_label(1, "tbl_cfm_halfw")
+    b.adds_reg(0, 1, 0)
+    b.ldr_imm(0, 0, 0)
+    b.mov_reg(1, 10)
+    b.lsrs_imm(1, 1, 1)
+    b.subs_reg(1, 1, 0)
+    b.mov_reg(0, 1)
+    b.mov_reg(1, 9)
+    b.lsrs_imm(1, 1, 1)
+    if gh // 2:
+        b.subs_imm(1, gh // 2)
+    b.mov32(12, pal.confirm_bg)
+    b.bl_label("draw_text")
+    b.mov_reg(0, 9)
+    b.lsrs_imm(0, 0, 1)
+    b.adds_imm(0, gh // 2 + 24)
+    b.bl_label("draw_stripe")
+    b.mov32_label(1, "tbl_modes")
+    b.ldrb_reg(2, 1, 5)
+    b.mov32(3, prim.g_boot_mode_addr)
+    b.str_imm(2, 3, 0)
+    b.bl_abs(prim.wdt_restart_addr)
+    b.mov32(0, 0xFFFFFFFF)
+    b.mov32(1, 0xFF000000)
+    b.bl_label("set_color")
     if prim.wdt_mode_reg is not None:
         b.ldr_sp_imm(3, 0)
-        b.ldr_lit(2, 0x00FFFFFF)
+        b.mov32(2, 0x00FFFFFF)
         b.and_w_reg(3, 3, 2)
-        b.ldr_lit(2, 0x22000000)
+        b.mov32(2, 0x22000000)
         b.orr_w_reg(3, 3, 2)
-        b.ldr_lit(2, prim.wdt_mode_reg)
+        b.mov32(2, prim.wdt_mode_reg)
         b.str_imm(3, 2, 0)
-
-    b.ldr_lit(3, prim.g_boot_mode_addr)
+    b.mov32(3, prim.g_boot_mode_addr)
     b.ldr_imm(3, 3, 0)
     b.movs_imm(0, 0)
     b.add_sp_imm(4)
     b.pop_w(0x8FF0)
 
-    b.label("draw_cards")
+    b.label("draw_bg")
+    b.push16(0x70, lr=True)
+    b.mov_reg(4, 9)
+    b.lsrs_imm(4, 4, 3)
+    b.cmp_imm(4, 0)
+    far_bcc(0, "bg_done")
+    b.movs_imm(5, 0)
+    b.movs_imm(6, 0)
+    b.label("bg_loop")
+    b.mov32_label(0, "tbl_bg")
+    b.ldr_reg(0, 0, 5)
+    b.mov_reg(12, 0)
+    b.mov_reg(0, 6)
+    b.mov_reg(1, 4)
+    b.movs_imm(2, 0)
+    b.mov_reg(3, 10)
+    b.bl_label("fill_box")
+    b.adds_reg(6, 6, 4)
+    b.adds_imm(5, 4)
+    b.cmp_imm(5, 32)
+    b.bcc_label(11, "bg_loop")
+    b.cmp_reg(6, 9)
+    b.bcc_label(2, "bg_done")
+    b.mov32_label(0, "tbl_bg")
+    b.ldr_imm(0, 0, 28)
+    b.mov_reg(12, 0)
+    b.mov_reg(1, 9)
+    b.subs_reg(1, 1, 6)
+    b.mov_reg(0, 6)
+    b.movs_imm(2, 0)
+    b.mov_reg(3, 10)
+    b.bl_label("fill_box")
+    b.label("bg_done")
+    b.pop16(0x70, pc=True)
+
+    b.label("draw_stars")
+    b.push16(0xF0, lr=True)
+    b.sub_sp_imm(12)
+    b.mov_reg(0, 10)
+    b.str_sp_imm(0, 4)
+    b.mov_reg(0, 9)
+    b.str_sp_imm(0, 0)
+    b.mov32_label(5, "tbl_stars")
+    b.movs_imm(4, len(star_specs))
+    b.label("star_loop")
+    b.ldrb_imm(0, 5, 1)
+    b.ldr_sp_imm(2, 0)
+    b.muls(0, 2)
+    b.lsrs_imm(0, 0, 8)
+    b.ldrb_imm(1, 5, 2)
+    b.ldrb_imm(2, 5, 0)
+    b.ldr_sp_imm(7, 4)
+    b.muls(2, 7)
+    b.lsrs_imm(2, 2, 8)
+    b.mov_reg(3, 1)
+    b.ldrb_imm(6, 5, 3)
+    b.lsls_imm(6, 6, 2)
+    b.mov32_label(7, "tbl_star_colors")
+    b.ldr_reg(6, 7, 6)
+    b.mov_reg(12, 6)
+    b.bl_label("fill_box")
+    b.adds_imm(5, 4)
+    b.subs_imm(4, 1)
+    b.bcc_label(1, "star_loop")
+    b.add_sp_imm(12)
+    b.pop16(0xF0, pc=True)
+
+    b.label("draw_sun")
+    b.push16(0xF0, lr=True)
+    b.sub_sp_imm(36)
+    b.mov_reg(0, 10)
+    b.lsrs_imm(0, 0, 1)
+    b.str_sp_imm(0, 0)
+    b.mov_reg(0, 9)
+    b.mov32(1, 85)
+    b.muls(0, 1)
+    b.lsrs_imm(0, 0, 8)
+    b.str_sp_imm(0, 4)
+    b.mov_reg(0, 10)
+    b.mov32(1, 77)
+    b.muls(0, 1)
+    b.lsrs_imm(0, 0, 8)
+    b.ldr_sp_imm(1, 4)
+    b.cmp_reg(0, 1)
+    b.bcc_label(9, "sun_r_ok")
+    b.mov_reg(0, 1)
+    b.label("sun_r_ok")
+    b.cmp_imm(0, 0)
+    far_bcc(0, "sun_done")
+    b.str_sp_imm(0, 8)
+    b.lsrs_imm(0, 0, 2)
+    b.cmp_imm(0, 0)
+    far_bcc(0, "sun_done")
+    b.str_sp_imm(0, 12)
+    b.ldr_sp_imm(0, 4)
+    b.ldr_sp_imm(1, 8)
+    b.subs_reg(0, 0, 1)
+    b.str_sp_imm(0, 24)
+    b.movs_imm(4, 0)
+    b.label("sun_loop")
+    b.mov32_label(7, "tbl_sun_halfw")
+    b.ldrb_reg(0, 7, 4)
+    b.ldr_sp_imm(1, 8)
+    b.muls(0, 1)
+    b.lsrs_imm(0, 0, 8)
+    b.mov_reg(6, 0)
+    b.ldr_sp_imm(2, 0)
+    b.subs_reg(2, 2, 6)
+    b.lsls_imm(3, 6, 1)
+    b.ldr_sp_imm(0, 24)
+    b.ldr_sp_imm(1, 12)
+    b.lsls_imm(6, 4, 2)
+    b.mov32_label(7, "tbl_sun_colors")
+    b.ldr_reg(6, 7, 6)
+    b.mov_reg(12, 6)
+    b.bl_label("fill_box")
+    b.ldr_sp_imm(0, 24)
+    b.ldr_sp_imm(1, 12)
+    b.adds_reg(0, 0, 1)
+    b.str_sp_imm(0, 24)
+    b.adds_imm(4, 1)
+    b.cmp_imm(4, 8)
+    b.bcc_label(11, "sun_loop")
+    b.label("sun_done")
+    b.add_sp_imm(36)
+    b.pop16(0xF0, pc=True)
+
+    b.label("draw_topbar")
     b.push16(0x10, lr=True)
-    b.sub_sp_imm(28)
+    for k in range(4):
+        b.mov32_label(0, "tbl_topbar")
+        b.ldr_imm(0, 0, k * 4)
+        b.mov_reg(12, 0)
+        if k == 0:
+            b.movs_imm(2, 0)
+            b.mov_reg(3, 10)
+            b.lsrs_imm(3, 3, 2)
+        elif k == 1:
+            b.mov_reg(3, 10)
+            b.lsrs_imm(3, 3, 2)
+            b.mov_reg(2, 3)
+        elif k == 2:
+            b.mov_reg(3, 10)
+            b.lsrs_imm(3, 3, 2)
+            b.lsls_imm(2, 3, 1)
+        else:
+            b.mov_reg(3, 10)
+            b.lsrs_imm(3, 3, 2)
+            b.lsls_imm(2, 3, 1)
+            b.adds_reg(2, 2, 3)
+            b.mov_reg(0, 10)
+            b.subs_reg(3, 0, 2)
+        b.movs_imm(0, 0)
+        b.mov32(1, topbar_h)
+        b.bl_label("fill_box")
+    b.pop16(0x10, pc=True)
+
+    b.label("draw_stripe")
+    b.push16(0x10, lr=True)
+    b.mov_reg(4, 0)
+    for k in range(3):
+        b.mov32_label(0, "tbl_stripe")
+        b.ldr_imm(0, 0, k * 4)
+        b.mov_reg(12, 0)
+        b.mov_reg(0, 4)
+        b.mov32(1, stripe_h)
+        b.mov_reg(2, 10)
+        b.lsrs_imm(2, 2, 1)
+        off = (-9 + 6 * k) * cw
+        b.mov32(3, abs(off))
+        if off < 0:
+            b.subs_reg(2, 2, 3)
+        else:
+            b.adds_reg(2, 2, 3)
+        b.mov32(3, stripe_seg_w)
+        b.bl_label("fill_box")
+    b.pop16(0x10, pc=True)
+
+    b.label("draw_header")
+    b.push16(0x10, lr=True)
+    b.mov32(12, pal.bg_top)
+    b.mov_reg(0, 10)
+    b.lsrs_imm(0, 0, 1)
+    b.mov32(1, credit_halfw)
+    b.subs_reg(0, 0, 1)
+    b.mov32(1, credit_y)
+    b.mov32_label(2, "str_credit")
+    b.mov32(3, pal.credit_fg)
+    b.bl_label("draw_text")
+    b.mov32(12, pal.bg_top)
+    b.mov_reg(0, 10)
+    b.lsrs_imm(0, 0, 1)
+    b.mov32(1, title_halfw)
+    b.subs_reg(0, 0, 1)
+    b.adds_imm(0, shadow_off)
+    b.mov32(1, title_y + shadow_off)
+    b.mov32_label(2, "str_title")
+    b.mov32(3, pal.title_shadow)
+    b.bl_label("draw_text")
+    b.mov32(12, pal.bg_top)
+    b.mov_reg(0, 10)
+    b.lsrs_imm(0, 0, 1)
+    b.mov32(1, title_halfw)
+    b.subs_reg(0, 0, 1)
+    b.mov32(1, title_y)
+    b.mov32_label(2, "str_title")
+    b.mov32(3, pal.title_fg)
+    b.bl_label("draw_text")
+    b.mov32(0, stripe_y)
+    b.bl_label("draw_stripe")
+    b.mov32(12, pal.bg_top)
+    b.mov_reg(0, 10)
+    b.lsrs_imm(0, 0, 1)
+    b.mov32(1, sub_halfw)
+    b.subs_reg(0, 0, 1)
+    b.mov32(1, sub_y)
+    b.mov32_label(2, "str_sub")
+    b.mov32(3, pal.sub_fg)
+    b.bl_label("draw_text")
+    b.pop16(0x10, pc=True)
+
+    b.label("draw_timer")
+    b.push16(0x10, lr=True)
+    b.mov32(12, pal.timer_border)
+    b.mov32(0, pill_y)
+    b.mov32(1, pill_outer_h)
+    b.mov_reg(2, 10)
+    b.lsrs_imm(2, 2, 1)
+    b.mov32(3, pill_outer_halfw)
+    b.subs_reg(2, 2, 3)
+    b.mov32(3, pill_outer_w)
+    b.bl_label("fill_box")
+    b.mov32(12, pal.timer_bg)
+    b.mov32(0, pill_inner_y)
+    b.mov32(1, pill_inner_h)
+    b.mov_reg(2, 10)
+    b.lsrs_imm(2, 2, 1)
+    b.mov32(3, pill_inner_halfw)
+    b.subs_reg(2, 2, 3)
+    b.mov32(3, pill_inner_w)
+    b.bl_label("fill_box")
+    b.mov_reg(0, 10)
+    b.lsrs_imm(0, 0, 1)
+    b.mov32(3, timer_halfw)
+    b.subs_reg(0, 0, 3)
+    b.mov32(1, pill_y + (pill_outer_h - gh) // 2)
+    b.cmp_imm(6, 0)
+    b.bcc_label(1, "dt_timer_str")
+    b.mov32_label(2, "str_manual")
+    b.b_w_label("dt_str_ready")
+    b.label("dt_timer_str")
+    b.mov_reg(2, 6)
+    b.subs_imm(2, 1)
+    b.lsls_imm(2, 2, timer_shift)
+    b.mov32_label(3, "tbl_timer")
+    b.adds_reg(2, 3, 2)
+    b.label("dt_str_ready")
+    b.mov32(3, pal.timer_fg)
+    b.mov32(12, pal.timer_bg)
+    b.bl_label("draw_text")
+    b.pop16(0x10, pc=True)
+
+    b.label("draw_cards")
+    b.push16(0xF0, lr=True)
+    b.sub_sp_imm(36)
+    b.mov_reg(7, 11)
+    b.adds_reg(0, 7, 7)
+    b.adds_reg(7, 7, 0)
+    b.mov_reg(0, 10)
+    b.subs_reg(0, 0, 7)
+    b.subs_reg(0, 0, 7)
+    b.str_sp_imm(0, 28)
+    b.mov_reg(0, 11)
+    b.lsls_imm(0, 0, 3)
+    b.mov_reg(1, 11)
+    b.lsls_imm(1, 1, 2)
+    b.adds_reg(0, 0, 1)
+    b.str_sp_imm(0, 32)
+    b.adds_imm(0, border + text_pad)
+    b.adds_reg(0, 0, 7)
+    b.str_sp_imm(0, 24)
     b.movs_imm(4, 0)
 
-    b.label("card_loop")
+    b.label("dc_loop")
     b.bl_abs(prim.wdt_restart_addr)
-
-    b.lsls_imm(0, 4, 2)
-    b.adds_reg(0, 0, 4)
-    b.adds_reg(0, 0, 4)
-    b.adds_reg(0, 0, 6)
-    b.str_sp_imm(0, 0)
-    b.lsls_imm(0, 0, 4)
-    b.subs_imm(0, 24)
-    b.str_sp_imm(0, 4)
-
-    b.mov_reg(3, 10)
-    b.sub_w_reg(3, 3, 11)
-    b.sub_w_reg(3, 3, 11)
-    b.str_sp_imm(3, 8)
-
+    b.mov_reg(0, 9)
+    b.lsrs_imm(0, 0, 1)
+    if base_center_off < 0:
+        b.mov32(1, -base_center_off)
+        b.subs_reg(0, 0, 1)
+    elif base_center_off > 0:
+        b.mov32(1, base_center_off)
+        b.adds_reg(0, 0, 1)
+    if step:
+        b.mov32(1, step)
+        b.mov_reg(2, 4)
+        b.muls(2, 1)
+        b.adds_reg(0, 0, 2)
+    b.mov_reg(6, 0)
     b.cmp_reg(4, 5)
-    b.bcc_label(1, "card_unsel")
+    far_bcc(1, "dc_unsel")
 
-    b.ldr_lit(0, c_sel_border)
-    b.mov_reg(12, 0)
-    b.adr_label(2, "tbl_sel_bg")
-    b.lsls_imm(1, 4, 2)
-    b.ldr_reg(1, 2, 1)
-    b.ldr_lit(0, c_sel_fg)
-    b.mov_reg(2, 4)
-    b.b_label("card_paint")
-
-    b.label("card_unsel")
-    b.ldr_lit(0, c_bg)
-    b.mov_reg(12, 0)
-    b.ldr_lit(1, c_unsel_bg)
-    b.ldr_lit(0, c_unsel_fg)
-    b.adds_imm3(2, 4, 3)
-
-    b.label("card_paint")
-    b.str_sp_imm(2, 24)
+    b.mov32(12, pal.card_sel_border)
+    b.mov_reg(0, 6)
+    b.mov32(1, card_h)
+    b.mov_reg(2, 7)
+    b.ldr_sp_imm(3, 28)
+    b.bl_label("fill_box")
+    b.mov32(12, pal.card_sel_bg)
+    b.mov_reg(0, 6)
+    b.adds_imm(0, border)
+    b.mov32(1, inner_h)
+    b.mov_reg(2, 7)
+    b.adds_imm(2, border)
+    b.ldr_sp_imm(3, 28)
+    b.subs_imm(3, border * 2)
+    b.bl_label("fill_box")
+    b.mov32(12, pal.card_sel_num_bg)
+    b.mov_reg(0, 6)
+    b.adds_imm(0, border)
+    b.mov32(1, inner_h)
+    b.mov_reg(2, 7)
+    b.adds_imm(2, border)
+    b.ldr_sp_imm(3, 32)
+    b.bl_label("fill_box")
+    b.movs_imm(0, 1)
+    b.str_sp_imm(0, 0)
+    b.mov32(0, pal.card_sel_bg)
+    b.str_sp_imm(0, 4)
+    b.mov32(0, pal.card_sel_fg)
+    b.str_sp_imm(0, 8)
+    b.mov32(0, pal.card_sel_fg)
     b.str_sp_imm(0, 12)
-    b.str_sp_imm(1, 16)
-    b.movs_imm(0, 29)
-    b.muls(2, 0)
-    b.adr_label(0, "str_cards")
-    b.adds_reg(2, 0, 2)
-    b.str_sp_imm(2, 20)
+    b.mov32(0, pal.card_sel_num_bg)
+    b.str_sp_imm(0, 16)
+    b.mov32(0, pal.card_sel_num_fg)
+    b.str_sp_imm(0, 20)
+    b.b_w_label("dc_texts")
 
-    b.ldr_sp_imm(0, 4)
-    b.subs_imm(0, 4)
-    b.movs_imm(1, 72)
-    b.mov_reg(2, 11)
-    b.subs_imm(2, 4)
-    b.ldr_sp_imm(3, 8)
-    b.adds_imm(3, 8)
+    b.label("dc_unsel")
+    b.mov32(12, pal.card_border_unsel)
+    b.mov_reg(0, 6)
+    b.mov32(1, card_h)
+    b.mov_reg(2, 7)
+    b.ldr_sp_imm(3, 28)
     b.bl_label("fill_box")
-
-    b.ldr_sp_imm(1, 16)
-    b.mov_reg(12, 1)
-    b.ldr_sp_imm(0, 4)
-    b.movs_imm(1, 64)
-    b.mov_reg(2, 11)
-    b.ldr_sp_imm(3, 8)
+    b.mov32(12, pal.card_bg_unsel)
+    b.mov_reg(0, 6)
+    b.adds_imm(0, border)
+    b.mov32(1, inner_h)
+    b.mov_reg(2, 7)
+    b.adds_imm(2, border)
+    b.ldr_sp_imm(3, 28)
+    b.subs_imm(3, border * 2)
     b.bl_label("fill_box")
+    for band_idx in range(3):
+        b.lsls_imm(0, 4, 3)
+        b.lsls_imm(1, 4, 2)
+        b.adds_reg(0, 0, 1)
+        b.mov32_label(1, "tbl_num_bg")
+        b.adds_reg(0, 1, 0)
+        b.ldr_imm(12, 0, band_idx * 4)
+        b.mov_reg(0, 6)
+        b.adds_imm(0, border)
+        if band_idx == 1:
+            b.adds_imm(0, band_h)
+        elif band_idx == 2:
+            b.adds_imm(0, 2 * band_h)
+        b.mov32(1, band_h if band_idx < 2 else inner_h - 2 * band_h)
+        b.mov_reg(2, 7)
+        b.adds_imm(2, border)
+        b.ldr_sp_imm(3, 32)
+        b.bl_label("fill_box")
+    b.movs_imm(0, 0)
+    b.str_sp_imm(0, 0)
+    b.mov32(0, pal.card_bg_unsel)
+    b.str_sp_imm(0, 4)
+    b.mov32(0, pal.card_label_unsel)
+    b.str_sp_imm(0, 8)
+    b.lsls_imm(0, 4, 2)
+    b.mov32_label(1, "tbl_card_accent")
+    b.ldr_reg(0, 1, 0)
+    b.str_sp_imm(0, 12)
+    b.lsls_imm(0, 4, 3)
+    b.lsls_imm(1, 4, 2)
+    b.adds_reg(0, 0, 1)
+    b.mov32_label(1, "tbl_num_bg")
+    b.adds_reg(0, 1, 0)
+    b.ldr_imm(0, 0, 4)
+    b.str_sp_imm(0, 16)
+    b.mov32(0, pal.num_fg_unsel)
+    b.str_sp_imm(0, 20)
 
-    b.ldr_sp_imm(0, 12)
-    b.ldr_sp_imm(1, 16)
-    b.bl_label("set_color")
-
-    if prim.cursor_is_pixel_xy:
-        b.ldr_sp_imm(2, 24)
-        b.lsls_imm(2, 2, 2)
-        b.adr_label(1, "tbl_card_halfw")
-        b.ldr_reg(2, 1, 2)
-        b.mov_reg(0, 10)
-        b.lsrs_imm(0, 0, 1)
-        b.subs_reg(0, 0, 2)
-        b.ldr_sp_imm(1, 4)
-        if card_text_pad:
-            b.adds_imm(1, card_text_pad)
-    else:
-        b.ldr_sp_imm(2, 24)
-        b.lsls_imm(2, 2, 2)
-        b.adr_label(1, "tbl_card_len")
-        b.ldr_reg(2, 1, 2)
-        b.mov_reg(1, 10)
-        b.lsrs_imm(1, 1, 3)
-        b.subs_reg(1, 1, 2)
-        b.lsrs_imm(1, 1, 1)
-        b.ldr_sp_imm(0, 0)
-    b.bl_abs(prim.video_set_cursor_addr)
-
-    b.ldr_sp_imm(0, 20)
-    b.bl_abs(prim.video_printf_addr)
-
+    b.label("dc_texts")
+    b.ldr_sp_imm(0, 16)
+    b.mov_reg(12, 0)
+    b.ldr_sp_imm(0, 32)
+    b.subs_imm(0, 2 * cw)
+    b.lsrs_imm(0, 0, 1)
+    b.adds_reg(0, 0, 7)
+    b.adds_imm(0, border)
+    b.mov_reg(1, 6)
+    b.adds_imm(1, num_dy)
+    b.lsls_imm(2, 4, 2)
+    b.mov32_label(3, "tbl_nums")
+    b.adds_reg(2, 3, 2)
+    b.ldr_sp_imm(3, 20)
+    b.bl_label("draw_text")
+    b.ldr_sp_imm(0, 4)
+    b.mov_reg(12, 0)
+    b.ldr_sp_imm(0, 24)
+    b.mov_reg(1, 6)
+    b.adds_imm(1, label_dy)
+    b.lsls_imm(2, 4, 4)
+    b.mov32_label(3, "tbl_labels")
+    b.adds_reg(2, 3, 2)
+    b.ldr_sp_imm(3, 8)
+    b.bl_label("draw_text")
+    b.ldr_sp_imm(0, 4)
+    b.mov_reg(12, 0)
+    b.ldr_sp_imm(0, 24)
+    b.mov_reg(1, 6)
+    b.adds_imm(1, desc_dy)
+    b.lsls_imm(2, 4, 5)
+    b.mov32_label(3, "tbl_descs")
+    b.adds_reg(2, 3, 2)
+    b.ldr_sp_imm(3, 12)
+    b.bl_label("draw_text")
+    b.ldr_sp_imm(0, 4)
+    b.mov_reg(12, 0)
+    b.ldr_sp_imm(0, 28)
+    b.adds_reg(0, 0, 7)
+    b.subs_imm(0, chev_pad + 2 * cw)
+    b.mov_reg(1, 6)
+    b.adds_imm(1, chev_dy)
+    b.mov32_label(2, "str_chev")
+    b.ldr_sp_imm(3, 12)
+    b.bl_label("draw_text")
+    b.ldr_sp_imm(0, 0)
+    b.cmp_imm(0, 0)
+    far_bcc(0, "dc_next")
+    b.mov32(12, pal.pill_border)
+    b.mov_reg(0, 6)
+    b.adds_imm(0, pill_dy)
+    b.mov32(1, pill_h)
+    b.ldr_sp_imm(2, 28)
+    b.adds_reg(2, 2, 7)
+    b.mov32(3, pill_inset + pill_w)
+    b.subs_reg(2, 2, 3)
+    b.mov32(3, pill_w)
+    b.bl_label("fill_box")
+    b.mov32(12, pal.pill_bg)
+    b.mov_reg(0, 6)
+    b.adds_imm(0, pill_dy + 2)
+    b.mov32(1, pill_h - 4)
+    b.ldr_sp_imm(2, 28)
+    b.adds_reg(2, 2, 7)
+    b.mov32(3, pill_inset + pill_w - 2)
+    b.subs_reg(2, 2, 3)
+    b.mov32(3, pill_w - 4)
+    b.bl_label("fill_box")
+    b.ldr_sp_imm(0, 28)
+    b.adds_reg(0, 0, 7)
+    b.mov32(3, pill_inset + pill_w - pill_pad_x)
+    b.subs_reg(0, 0, 3)
+    b.mov_reg(1, 6)
+    b.adds_imm(1, pill_text_dy)
+    b.mov32_label(2, "str_selected")
+    b.mov32(3, pal.pill_fg)
+    b.mov32(12, pal.pill_bg)
+    b.bl_label("draw_text")
+    b.label("dc_next")
     b.adds_imm(4, 1)
     b.cmp_imm(4, 3)
-    b.bcc_label(11, "card_loop")
-    b.add_sp_imm(28)
-    b.pop16(0x10, pc=True)
+    far_bcc(11, "dc_loop")
+    b.add_sp_imm(36)
+    b.pop16(0xF0, pc=True)
+
+    b.label("draw_text")
+    b.push16(0x70, lr=True)
+    b.mov_reg(4, 0)
+    b.mov_reg(5, 1)
+    b.mov_reg(6, 2)
+    b.mov_reg(0, 3)
+    b.mov_reg(1, 12)
+    b.bl_label("set_color")
+    if prim.cursor_is_pixel_xy:
+        b.mov_reg(0, 4)
+        b.mov_reg(1, 5)
+    elif scale == 3:
+        b.mov_reg(0, 4)
+        b.mov32(2, 43691)
+        b.muls(0, 2)
+        b.lsrs_imm(0, 0, 20)
+        b.mov_reg(1, 5)
+        b.mov32(2, 43691)
+        b.muls(1, 2)
+        b.lsrs_imm(1, 1, 21)
+    else:
+        col_shift = 3 if scale == 1 else 4 if scale == 2 else 5
+        b.mov_reg(0, 4)
+        b.lsrs_imm(0, 0, col_shift)
+        b.mov_reg(1, 5)
+        b.lsrs_imm(1, 1, col_shift + 1)
+    b.bl_abs(prim.video_set_cursor_addr)
+    b.mov_reg(0, 6)
+    b.bl_abs(prim.video_printf_addr)
+    b.pop16(0x70, pc=True)
 
     b.label("set_color")
     b.mov_reg(2, 0)
@@ -2863,16 +3263,16 @@ def _build_vivid_argb8888_payload(
         and ((prim.bgx_var - c_min) & 3) == 0
         and ((prim.eorx_var - c_min) & 3) == 0
     ):
-        b.ldr_lit(3, c_min)
+        b.mov32(3, c_min)
         b.str_imm(0, 3, prim.fgx_var - c_min)
         b.str_imm(1, 3, prim.bgx_var - c_min)
         b.str_imm(2, 3, prim.eorx_var - c_min)
     else:
-        b.ldr_lit(3, prim.fgx_var)
+        b.mov32(3, prim.fgx_var)
         b.str_imm(0, 3, 0)
-        b.ldr_lit(3, prim.bgx_var)
+        b.mov32(3, prim.bgx_var)
         b.str_imm(1, 3, 0)
-        b.ldr_lit(3, prim.eorx_var)
+        b.mov32(3, prim.eorx_var)
         b.str_imm(2, 3, 0)
     b.emit16(0x4770)
 
@@ -2902,55 +3302,85 @@ def _build_vivid_argb8888_payload(
     b.pop16(0x70, pc=False)
     b.emit16(0x4770)
 
-    b.emit_literals_here()
     b.align4()
-    b.label("tbl_sel_bg")
-    b.emit_word(c_rec_bg)
-    b.emit_word(c_fb_bg)
-    b.emit_word(c_norm_bg)
-
-    b.label("tbl_card_halfw")
-    for v in card_halfw:
+    b.label("tbl_bg")
+    for v in pal.bg_bands:
         b.emit_word(v)
-    b.label("tbl_card_len")
-    for v in card_lens:
+    b.label("tbl_sun_colors")
+    for v in pal.sun_colors:
         b.emit_word(v)
-
+    b.label("tbl_star_colors")
+    for v in pal.star_colors:
+        b.emit_word(v)
+    b.label("tbl_topbar")
+    for v in pal.topbar:
+        b.emit_word(v)
+    b.label("tbl_stripe")
+    for v in pal.stripe_colors:
+        b.emit_word(v)
+    b.label("tbl_card_accent")
+    for v in pal.card_accent:
+        b.emit_word(v)
+    b.label("tbl_num_bg")
+    for tri in pal.num_bg_unsel:
+        for v in tri:
+            b.emit_word(v)
+    b.label("tbl_cfm_colors")
+    for v in pal.confirm_fg:
+        b.emit_word(v)
     b.label("tbl_cfm_halfw")
-    for v in cfm_halfw:
-        b.emit_word(v)
-    b.label("tbl_cfm_len")
-    for v in cfm_lens:
-        b.emit_word(v)
-
+    for s in cfm_texts:
+        b.emit_word(len(s) * cw // 2)
     b.label("tbl_modes")
     b.emit_bytes_raw(bytes([prim.recovery_value & 0xFF, prim.fastboot_value & 0xFF, prim.normal_value & 0xFF, 0]))
-
     b.align4()
-    b.label("str_hdr")
+    b.label("tbl_sun_halfw")
+    b.emit_bytes_raw(bytes(sun_half_frac))
+    b.label("tbl_stars")
+    b.emit_bytes_raw(bytes(star_table))
+    b.align4()
+    b.label("tbl_nums")
+    for i in range(3):
+        s = f"{i + 1:02d}".encode()
+        b.emit_bytes_raw(s + b"\x00" * (4 - len(s)))
+    b.align4()
+    b.label("tbl_labels")
+    for s in labels:
+        assert len(s) < 16
+        b.emit_bytes_raw(s + b"\x00" * (16 - len(s)))
+    b.label("tbl_descs")
+    for s in descs:
+        assert len(s) < 32
+        b.emit_bytes_raw(s + b"\x00" * (32 - len(s)))
+    b.label("tbl_timer")
+    for s in timer_texts:
+        assert len(s) + 1 <= 16
+        b.emit_bytes_raw(s + b"\x00" * (16 - len(s)))
+    b.label("str_manual")
+    b.emit_bytes_raw(manual_text + b"\x00")
+    b.align4()
+    b.label("str_credit")
+    b.emit_bytes_raw(credit_text + b"\x00")
+    b.label("str_title")
     b.emit_bytes_raw(title_text + b"\x00")
+    b.label("str_sub")
+    b.emit_bytes_raw(sub_text + b"\x00")
+    b.label("str_chev")
+    b.emit_bytes_raw(chev_text + b"\x00")
+    b.label("str_selected")
+    b.emit_bytes_raw(selected_text + b"\x00")
     b.align4()
-    b.label("str_ftr")
-    b.emit_bytes_raw(footer_text + b"\x00")
-    b.align4()
-    b.label("str_cards")
-    for s in card_texts:
-        assert len(s) <= 28
-        b.emit_bytes_raw(s + b"\x00" * (29 - len(s)))
-    b.align4()
-    b.label("str_cfm")
+    b.label("tbl_cfm")
     for s in cfm_texts:
-        assert len(s) <= 28
-        b.emit_bytes_raw(s + b"\x00" * (29 - len(s)))
-
+        assert len(s) < 32
+        b.emit_bytes_raw(s + b"\x00" * (32 - len(s)))
     return b.finalize()
-
 
 def build_modern_text_menu_payload(
     prim: ModernTextMenuPrimitives,
     base_va: int,
     patch_mode: str = "minimal",
-    theme_name: str = "neon",
+    theme_name: str = DEFAULT_THEME,
 ) -> bytes:
     if not prim.supported:
         raise ValueError("Modern text menu primitives are not ready.")
@@ -2972,7 +3402,7 @@ def build_modern_text_menu_payload(
     vivid = str(patch_mode).lower() == "vivid-ui"
     chosen_theme = str(theme_name).lower()
     if chosen_theme not in VIVID_THEMES:
-        chosen_theme = "neon"
+        chosen_theme = DEFAULT_THEME
 
     if vivid and prim.vivid_ui_ready:
         return _build_vivid_argb8888_payload(prim, base_va, VIVID_THEMES[chosen_theme])

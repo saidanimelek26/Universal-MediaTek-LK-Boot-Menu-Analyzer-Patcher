@@ -25,6 +25,7 @@ from .exporters import (
     export_phase2_markdown,
 )
 from .integration_planner import plan_boot_menu_integration
+from .themes import DEFAULT_THEME
 from .patcher import (
     PatchExecutionResult,
     apply_safe_patch,
@@ -44,7 +45,7 @@ def _fmt_addr(val: Optional[int]) -> str:
 
 def _print_themes() -> None:
     print("=" * 78)
-    print(" Available Vivid LK Boot Menu UI Themes")
+    print(" Available LK Boot Menu UI Theme")
     print("=" * 78)
     for name, pal in sorted(VIVID_THEMES.items()):
         print(f"  {name:<10} : {pal.description}")
@@ -158,7 +159,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("binary", nargs="?", help="Path to MediaTek LK binary (e.g. lk.bin)")
     parser.add_argument("--mode", choices=("vivid-ui", "minimal"), default=None, help="Patch mode (default: vivid-ui, or from lk.config)")
-    parser.add_argument("--theme", choices=sorted(VIVID_THEMES.keys()), default=None, help="Vivid UI theme preset (default: neon)")
+    parser.add_argument("--theme", choices=sorted(VIVID_THEMES.keys()), default=None, help=f"UI theme preset (default: {DEFAULT_THEME})")
     parser.add_argument("--no-auto-menu", action="store_true", help="Keep hardware key trigger instead of auto-entering boot menu")
     parser.add_argument(
         "--cert-bypass",
@@ -185,7 +186,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--symbols", help="Optional external Ghidra/IDA symbols file (.csv or .json)")
     parser.add_argument("--uart-log", help="Optional UART boot log")
     parser.add_argument("--export-ghidra", help="Optional Ghidra Python script output path")
-    parser.add_argument("--themes", action="store_true", help="List available vivid UI themes and exit")
+    parser.add_argument("--themes", action="store_true", help="List the available UI theme and exit")
     parser.add_argument("--disasm", help="Disassemble a specific function hex VA and exit")
     parser.add_argument("--search", help="Search functions and strings and exit")
 
@@ -280,12 +281,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg["CONFIG_PATCH_CERT_BYPASS"] = "auto"
         if str(cfg.get("CONFIG_PATCH_STRATEGY", "")) == "MODERN_TEXT_BOOT_MENU":
             cfg_mode = str(cfg.get("CONFIG_PATCH_MODE", "vivid-ui")).lower()
-            cfg_theme = str(cfg.get("CONFIG_PATCH_UI_THEME", "neon")).lower()
+            cfg_theme = str(cfg.get("CONFIG_PATCH_UI_THEME", DEFAULT_THEME)).lower()
             plan = plan_boot_menu_integration(session, patch_mode=cfg_mode, ui_theme=cfg_theme)
             apply_plan_to_config(cfg, plan)
     else:
         desired_mode = args.mode or "vivid-ui"
-        desired_theme = args.theme or "neon"
+        desired_theme = args.theme or DEFAULT_THEME
         desired_cert_bypass = args.cert_bypass or "auto"
         plan = plan_boot_menu_integration(session, patch_mode=desired_mode, ui_theme=desired_theme)
         cfg = generate_kconfig(
@@ -347,7 +348,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     patch_mode = str(cfg.get("CONFIG_PATCH_MODE", "vivid-ui")).lower()
-    theme_name = str(cfg.get("CONFIG_PATCH_UI_THEME", "neon")).lower()
+    theme_name = str(cfg.get("CONFIG_PATCH_UI_THEME", DEFAULT_THEME)).lower()
     auto_menu = bool(cfg.get("CONFIG_PATCH_AUTO_BOOT_MENU", True))
 
     if args.output:

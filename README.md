@@ -1,6 +1,20 @@
 # Universal MediaTek LK Boot Menu Analyzer & Patcher
 
-One-command terminal tool that analyzes any MediaTek Little Kernel (`lk.bin`), reconstructs its boot flow, generates and validates a Linux-kernel-style `lk.config` (Kconfig format), and builds a safe patched binary with automatic backup, cert2 secure-boot bypass, and static disassembly verification.
+One-command terminal tool that analyzes any MediaTek Little Kernel (`lk.bin`), reconstructs its boot flow, generates and validates a Linux-kernel-style `lk.config` (Kconfig format), and builds a safe patched binary with automatic backup, cert2 secure-boot bypass, static disassembly verification, and the **Sunset Arcade** boot menu UI.
+
+Developed by Melek Saidani. Released under the GNU General Public License v3.0 (GPL-3.0-only).
+
+## Sunset Arcade Boot Menu UI
+
+The vivid ARGB8888 boot menu uses the single built-in `sunset` theme (the old `neon`, `emerald` and `ocean` presets were removed):
+
+- Layered plum/magenta gradient with stars, a striped sunset sun, and a four-color arcade top bar.
+- Header credits `DEVELOPED BY MELEK SAIDANI`, title `B O O T  M E N U`, subtitle `CHOOSE YOUR BOOT PATH`, and a live countdown pill.
+- Three rounded-style cards for `RECOVERY`, `FASTBOOT`, and `NORMAL BOOT`, each with its own gradient number block, label, description, chevrons, and a `SELECTED` tag on the active card.
+- The old bottom footer text and the bottom `UP / DOWN / SELECT` hint box were removed.
+- A 7-second automatic boot timer: if no key is pressed, `NORMAL BOOT` is selected automatically and Android starts. Pressing `VOL+`, `VOL-`, or `PWR` cancels the countdown and switches the pill to `MANUAL SELECT`.
+- Controls: `VOL+` moves up, `VOL-` moves down, `PWR` confirms the highlighted mode.
+- Works with any LK font scale (1-4) and with both pixel and character-cell `video_set_cursor` implementations.
 
 ## Quick Usage (One Command)
 
@@ -11,10 +25,8 @@ python main.py lk.bin
 # Name the generated config after the device (saved as realme_c21.config)
 python main.py lk.img --device "REALME C21"
 
-# Pick a vivid color theme (neon, sunset, emerald, ocean)
+# Only one UI theme is available (kept for compatibility)
 python main.py lk.bin --theme sunset
-python main.py lk.bin --theme emerald
-python main.py lk.bin --theme ocean
 
 # Minimal 2-byte auto-boot-menu patch (keeps original stock LK text UI)
 python main.py lk.bin --mode minimal
@@ -59,6 +71,12 @@ If the original image ends with trailing zero padding (common for partition dump
 The cert2 implementation in `lk_analyzer/cert_bypass.py` is dependency-free (standard library only) and follows the on-disk semantics of [lk-unlock](https://github.com/georgiynesterov/lk-unlock), [liblk](https://github.com/R0rt1z2/liblk) and [lkpatcher](https://github.com/R0rt1z2/lkpatcher/).
 
 > **Warning:** The bypass relies on Preloader verification weaknesses and only works on devices affected by them. Static validation cannot replace a real hardware test: keep a verified backup (the tool creates one automatically) and make sure you can restore the device before flashing a modified LK. Only modify devices you own.
+
+## License
+
+Copyright (C) 2026 Melek Saidani.
+
+This project is licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`). See the [LICENSE](LICENSE) file for the full license text. You may redistribute and/or modify it under the terms of the GPL-3.0; any distributed derivative must remain free software under the same license and include the corresponding source code.
 
 ## Tests
 

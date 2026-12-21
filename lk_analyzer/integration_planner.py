@@ -9,10 +9,12 @@ from .arch import DisassemblerBackend
 from .engine import AnalysisSession
 from .models import InstructionSet
 from .modern_menu import (
+    MENU_AUTO_BOOT_SECONDS,
     build_modern_text_menu_payload,
     discover_modern_text_menu_primitives,
     find_modern_code_donors,
 )
+from .themes import DEFAULT_THEME
 
 
 @dataclass
@@ -159,7 +161,7 @@ def _plan_modern_text_boot_menu(
     cand: Any,
     charging_warnings: List[str],
     patch_mode: str = "minimal",
-    ui_theme: str = "neon",
+    ui_theme: str = DEFAULT_THEME,
 ) -> IntegrationPlan:
     report = session.report
     missing: List[str] = []
@@ -308,8 +310,10 @@ def _plan_modern_text_boot_menu(
     safety_notes.append(
         f"The injected menu first reads g_boot_mode at 0x{prim.g_boot_mode_addr:08x}; when it is non-zero (recovery, "
         f"fastboot, meta, factory, charging, etc.) the menu is skipped and the original value remains in r3 for the "
-        f"stock comparison/branch. On normal boot it displays Recovery / Fastboot / Normal choices and writes the "
-        f"selected existing mode value to g_boot_mode."
+        f"stock comparison/branch. On normal boot it displays the Sunset Arcade menu (Recovery / Fastboot / Normal "
+        f"Boot), starts a {MENU_AUTO_BOOT_SECONDS}-second countdown, and writes the selected existing mode value to "
+        f"g_boot_mode. If no key is pressed, Normal Boot is selected automatically when the countdown expires; "
+        f"pressing Volume Up, Volume Down, or Power cancels the countdown for manual choice."
     )
     donor_impact = (
         "The donor region contains legacy unlock/lock UI helper routines, so those fastboot confirmation commands "
@@ -353,7 +357,7 @@ def _plan_modern_text_boot_menu(
 def plan_boot_menu_integration(
     session: AnalysisSession,
     patch_mode: str = "minimal",
-    ui_theme: str = "neon",
+    ui_theme: str = DEFAULT_THEME,
 ) -> IntegrationPlan:
     report = session.report
     recon = report.boot_flow_reconstruction

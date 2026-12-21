@@ -12,6 +12,7 @@ from .engine import AnalysisSession
 from .integration_planner import IntegrationPlan, plan_boot_menu_integration
 from .models import Architecture, InstructionSet
 from .modern_menu import discover_modern_text_menu_primitives
+from .themes import DEFAULT_THEME
 from .ui_patcher import VIVID_THEMES, discover_ui_primitives
 
 _BRANCH_TARGET_RE = re.compile(r"#(0x[0-9a-fA-F]+|\d+)$")
@@ -98,7 +99,7 @@ def generate_kconfig(
     session: AnalysisSession,
     plan: Optional[IntegrationPlan] = None,
     patch_mode: str = "vivid-ui",
-    ui_theme: str = "neon",
+    ui_theme: str = DEFAULT_THEME,
     auto_boot_menu: bool = True,
     device_identity: Optional[DeviceIdentity] = None,
     device_name: Optional[str] = None,
@@ -555,7 +556,7 @@ def validate_kconfig_against_binary(
     if patch_mode not in ("vivid-ui", "minimal"):
         res.errors.append(f"Invalid CONFIG_PATCH_MODE '{patch_mode}' (expected 'vivid-ui' or 'minimal').")
 
-    ui_theme = str(cfg.get("CONFIG_PATCH_UI_THEME", "neon")).lower()
+    ui_theme = str(cfg.get("CONFIG_PATCH_UI_THEME", DEFAULT_THEME)).lower()
     if patch_mode == "vivid-ui" and ui_theme not in VIVID_THEMES:
         res.errors.append(
             f"Invalid CONFIG_PATCH_UI_THEME '{ui_theme}' (available: {', '.join(sorted(VIVID_THEMES))})."

@@ -153,6 +153,13 @@ class Thumb2Builder:
     def ldrb_reg(self, rt: int, rn: int, rm: int) -> None:
         self.emit16(0x5C00 | (rm << 6) | (rn << 3) | rt)
 
+    def ldrb_imm(self, rt: int, rn: int, off_bytes: int) -> None:
+        if rt < 8 and rn < 8 and 0 <= off_bytes <= 31:
+            self.emit16(0x7800 | (off_bytes << 6) | (rn << 3) | rt)
+        else:
+            assert 0 <= off_bytes <= 4095
+            self.emit32(0xF890 | (rn & 0xF), ((rt & 0xF) << 12) | (off_bytes & 0xFFF))
+
     def strh_post2(self, rt: int, rn: int) -> None:
         self.emit32(0xF820 | (rn & 0xF), ((rt & 0xF) << 12) | 0x0B02)
 
@@ -169,6 +176,18 @@ class Thumb2Builder:
         imm3 = (imm16 >> 8) & 7
         imm8 = imm16 & 0xFF
         self.emit32(0xF2C0 | (i << 10) | imm4, (imm3 << 12) | (rd << 8) | imm8)
+
+    def mov32(self, rd: int, value: int) -> None:
+        val32 = value & 0xFFFFFFFF
+        self.movw(rd, val32 & 0xFFFF)
+        if val32 > 0xFFFF:
+            self.movt(rd, (val32 >> 16) & 0xFFFF)
+
+    def mov32_label(self, rd: int, target_label: str) -> None:
+        off = len(self.buf)
+        self.movw(rd, 0)
+        self.movt(rd, 0)
+        self.fixups.append((off, "mov32", target_label, rd))
 
     def str_post4(self, rt: int, rn: int) -> None:
         self.emit32(0xF840 | (rn & 0xF), ((rt & 0xF) << 12) | 0x0B04)
@@ -332,4 +351,18 @@ class Thumb2Builder:
                     0xF000 | (s << 10) | imm10,
                     0xD000 | (j1 << 13) | (j2 << 11) | imm11,
                 )
+            elif kind == "mov32":
+                low = tgt_va & 0xFFFF
+                high = (tgt_va >> 16) & 0xFFFF
+                rd = arg & 0xF
+                lo4 = (low >> 12) & 0xF
+                loi = (low >> 11) & 1
+                lo3 = (low >> 8) & 7
+                lo8 = low & 0xFF
+                hi4 = (high >> 12) & 0xF
+                hii = (high >> 11) & 1
+                hi3 = (high >> 8) & 7
+                hi8 = high & 0xFF
+                struct.pack_into("<HH", self.buf, off, 0xF240 | (loi << 10) | lo4, (lo3 << 12) | (rd << 8) | lo8)
+                struct.pack_into("<HH", self.buf, off + 4, 0xF2C0 | (hii << 10) | hi4, (hi3 << 12) | (rd << 8) | hi8)
         return bytes(self.buf)
